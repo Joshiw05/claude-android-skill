@@ -1,0 +1,11 @@
+# Backlog
+
+- Schulteranteile sind per Namens-Heuristik zugeordnet (Phase 2). Einzelne Fehlzuordnungen per Override-Tabelle korrigieren.
+- Deutsche Übungsnamen (Übersetzungstabelle) und deutsche Ausführungstexte.
+- 14 Seed-Übungen haben keine Bilder.
+- Optional: eigene Demo-Video-Bibliothek (lokale Dateien oder Links).
+- Optional: Health Connect für Körpergewicht.
+
+- Echte Gerätefotos/-animationen je Hersteller (Bildrechte klären oder selbst fotografieren); aktuell generische Demos.
+- Weitere Gerätelinien (Hammer Strength Select/HD, Hoist Mi6, Gym80 Edition Line), Gerätesuche per Barcode/QR im Gym.
+- Bottom-Nav hat 6 Tabs: Einstellungen in ein Overflow-Menü verlegen.

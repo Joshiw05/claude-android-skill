@@ -1,0 +1,366 @@
+package de.gymtracker.ui.training
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import dagger.hilt.android.lifecycle.HiltViewModel
+import de.gymtracker.core.model.SetType
+import de.gymtracker.core.workout.RestTimerState
+import de.gymtracker.AppState
+import de.gymtracker.data.Haptics
+import de.gymtracker.data.RestNotifier
+import de.gymtracker.core.workout.CardioMath
+import de.gymtracker.core.workout.Superset
+import de.gymtracker.core.workout.SupersetMember
+import de.gymtracker.data.db.entity.CardioLogEntity
+import de.gymtracker.data.db.entity.ExerciseEntity
+import de.gymtracker.data.db.entity.LoggedSetEntity
+import de.gymtracker.data.db.entity.SessionExerciseEntity
+import de.gymtracker.data.db.entity.SessionFull
+import de.gymtracker.data.db.entity.SetHistoryRow
+import de.gymtracker.data.repo.FinishResult
+import de.gymtracker.core.progression.Suggestion
+import de.gymtracker.data.repo.ProgressionService
+import de.gymtracker.data.repo.WorkoutRepository
+import de.gymtracker.data.settings.AppSettings
+import de.gymtracker.data.settings.SettingsStore
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import java.time.Instant
+import javax.inject.Inject
+
+/** Pausen-Vorgaben. Standard- und Aufwärmpause sind in den Einstellungen änderbar. */
+object RestDefaults {
+    val PRESETS = listOf(60, 90, 120, 180, 240)
+    const val DEFAULT_SECONDS = AppSettings.DEFAULT_REST_SECONDS
+    const val WARMUP_SECONDS = AppSettings.DEFAULT_WARMUP_REST_SECONDS
+}
+
+@OptIn(ExperimentalCoroutinesApi::class)
+@HiltViewModel
+class WorkoutViewModel @Inject constructor(
+    private val repo: WorkoutRepository,
+    private val haptics: Haptics,
+    private val progression: ProgressionService,
+    private val restNotifier: RestNotifier,
+    private val settings: SettingsStore,
+) : ViewModel() {
+
+    val session: StateFlow<SessionFull?> = repo.observeRunning()
+        .flatMapLatest { running -> if (running == null) flowOf(null) else repo.observeFull(running.id) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+
+    /** Sekundentakt für Session- und Pausenanzeige. */
+    val nowMs: StateFlow<Long> = flow {
+        while (true) {
+            emit(System.currentTimeMillis())
+            delay(1_000)
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), System.currentTimeMillis())
+
+    val restSeconds = MutableStateFlow(settings.current.restSeconds)
+    val restTimer = MutableStateFlow<RestTimerState?>(null)
+    private var restJob: Job? = null
+
+    /** Letzte Leistung je Übung (für "Letztes Mal"). */
+    val previous = MutableStateFlow<Map<Long, List<SetHistoryRow>>>(emptyMap())
+
+    /** Progressionsvorschlag je Session-Übung (nur für Übungen aus einem Plan). */
+    val suggestions = MutableStateFlow<Map<Long, Suggestion>>(emptyMap())
+
+    init {
+        viewModelScope.launch {
+            var lastSessionId: Long? = null
+            session.collect { full ->
+                // Neue Session: "Letztes Mal" und Vorschläge neu laden, da sich die Historie geändert hat.
+                if (full?.session?.id != lastSessionId) {
+                    lastSessionId = full?.session?.id
+                    previous.value = emptyMap()
+                    suggestions.value = emptyMap()
+                }
+                val planned = full?.exercises.orEmpty()
+                    .filter { it.sessionExercise.plannedExerciseId != null && it.sessionExercise.id !in suggestions.value }
+                if (planned.isNotEmpty()) {
+                    val loaded = planned.mapNotNull { se ->
+                        progression.suggest(se.sessionExercise.plannedExerciseId!!, full?.session?.gymProfileId)
+                            ?.let { se.sessionExercise.id to it }
+                    }.toMap()
+                    suggestions.update { it + loaded }
+                }
+                val missing = full?.exercises.orEmpty().map { it.exercise.id }.filter { it !in previous.value }.distinct()
+                if (missing.isNotEmpty()) {
+                    val loaded = missing.associateWith { repo.lastPerformance(it) }
+                    previous.update { it + loaded }
+                }
+            }
+        }
+    }
+
+    fun addExercise(exerciseId: Long) {
+        viewModelScope.launch {
+            val s = repo.runningSessionId() ?: return@launch
+            repo.addExercise(s, exerciseId)
+        }
+    }
+
+    /** Übung, die gerade über die Bibliothek getauscht wird (der Picker liefert nur eine ID zurück). */
+    private var pendingSwap: Long? = null
+
+    fun prepareSwapFromLibrary(sessionExerciseId: Long) {
+        pendingSwap = sessionExerciseId
+    }
+
+    /** Ergebnis des Übungs-Pickers: tauscht, wenn ein Tausch vorbereitet wurde, sonst hinzufügen. */
+    fun onPicked(exerciseId: Long) {
+        val swap = pendingSwap
+        pendingSwap = null
+        if (swap != null) swap(swap, exerciseId) else addExercise(exerciseId)
+    }
+
+    /** Wird hochgezählt, wenn Sätze von außen geändert wurden und die Eingabefelder neu starten müssen. */
+    val revisions = MutableStateFlow<Map<Long, Int>>(emptyMap())
+
+    private fun bump(sessionExerciseId: Long) = revisions.update { it + (sessionExerciseId to ((it[sessionExerciseId] ?: 0) + 1)) }
+
+    /** Ergebnis der letzten Aktion zum Anzeigen (Snackbar-artige Meldung); wird von der UI konsumiert. */
+    val message = MutableStateFlow<String?>(null)
+
+    fun consumeMessage() {
+        message.value = null
+    }
+
+    fun addWarmups(sessionExerciseId: Long) {
+        viewModelScope.launch {
+            val n = repo.addWarmups(sessionExerciseId)
+            message.value = if (n > 0) "$n Aufwärmsätze hinzugefügt" else "Kein Aufwärmen nötig oder noch kein Arbeitsgewicht eingetragen"
+            bump(sessionExerciseId)
+        }
+    }
+
+    fun addWarmupsForAll() {
+        viewModelScope.launch {
+            val s = repo.runningSessionId() ?: return@launch
+            val n = repo.addWarmupsForAll(s)
+            message.value = if (n > 0) "$n Aufwärmsätze hinzugefügt" else "Kein Aufwärmen nötig oder noch keine Arbeitsgewichte eingetragen"
+            session.value?.exercises?.forEach { bump(it.sessionExercise.id) }
+        }
+    }
+
+    fun addDropSet(set: LoggedSetEntity) {
+        viewModelScope.launch {
+            val id = repo.addDropSet(set.id, set.sessionExerciseId)
+            if (id == null) message.value = "Kein leichteres Gewicht einstellbar"
+            bump(set.sessionExerciseId)
+        }
+    }
+
+    /** Ersatzvorschläge für den Tausch-Dialog. */
+    val alternatives = MutableStateFlow<List<ExerciseEntity>>(emptyList())
+
+    fun loadAlternatives(sessionExerciseId: Long) {
+        alternatives.value = emptyList()
+        viewModelScope.launch { alternatives.value = repo.alternatives(sessionExerciseId) }
+    }
+
+    fun swap(sessionExerciseId: Long, newExerciseId: Long) {
+        viewModelScope.launch {
+            val old = repo.runningSessionId()?.let { repo.getFull(it) }?.exercises?.firstOrNull { it.sessionExercise.id == sessionExerciseId }
+            val target = repo.swapExercise(sessionExerciseId, newExerciseId)
+            // Vorschlag der alten Übung gilt nicht mehr, der neue wird mit der Historie der Ersatzübung berechnet.
+            suggestions.update { it - sessionExerciseId - target }
+            val full = repo.runningSessionId()?.let { repo.getFull(it) }
+            val planned = full?.exercises?.firstOrNull { it.sessionExercise.id == target }?.sessionExercise?.plannedExerciseId
+            if (planned != null) {
+                progression.suggest(planned, full.session.gymProfileId, newExerciseId)?.let { sg -> suggestions.update { it + (target to sg) } }
+            }
+            if (newExerciseId !in previous.value) previous.update { it + (newExerciseId to repo.lastPerformance(newExerciseId)) }
+            bump(sessionExerciseId); bump(target)
+            if (old != null) message.value = "${old.exercise.name} getauscht"
+        }
+    }
+
+    /** Übernimmt den Progressionsvorschlag in die offenen Sätze. */
+    fun applySuggestion(sessionExerciseId: Long) {
+        val sg = suggestions.value[sessionExerciseId] ?: return
+        viewModelScope.launch {
+            repo.applySuggestion(sessionExerciseId, sg)
+            bump(sessionExerciseId)
+        }
+    }
+
+    fun linkSuperset(sessionExerciseId: Long) {
+        viewModelScope.launch {
+            if (!repo.linkSuperset(sessionExerciseId)) message.value = "Es gibt keine nächste Übung für einen Supersatz"
+        }
+    }
+
+    fun unlinkSuperset(sessionExerciseId: Long) {
+        viewModelScope.launch { repo.unlinkSuperset(sessionExerciseId) }
+    }
+
+    /** "Weiter mit: X" im Supersatz (ohne Pause zwischen den Übungen). */
+    val supersetHint = MutableStateFlow<String?>(null)
+
+    fun addCardio(activity: String, durationSeconds: Int, distanceMeters: Double?) {
+        viewModelScope.launch {
+            val s = repo.runningSessionId() ?: return@launch
+            repo.addCardio(s, activity, durationSeconds, distanceMeters, Instant.now())
+        }
+    }
+
+    fun deleteCardio(log: CardioLogEntity) {
+        viewModelScope.launch { repo.deleteCardio(log) }
+    }
+
+    fun addSet(sessionExerciseId: Long) {
+        viewModelScope.launch { repo.addSet(sessionExerciseId) }
+    }
+
+    fun updateSet(set: LoggedSetEntity) {
+        viewModelScope.launch { repo.updateSet(set) }
+    }
+
+    /**
+     * Hakt einen Satz ab oder öffnet ihn wieder. Pausen-Regeln:
+     * Aufwärmsätze kurze Pause; Drop-Ketten ohne Pause bis zum letzten Drop; im Supersatz erst nach der Runde.
+     */
+    fun setCompleted(set: LoggedSetEntity, completed: Boolean) {
+        viewModelScope.launch {
+            repo.updateSet(set.copy(isCompleted = completed, completedAt = if (completed) Instant.now() else null))
+            if (!completed) {
+                supersetHint.value = null
+                return@launch
+            }
+            val full = repo.runningSessionId()?.let { repo.getFull(it) }
+            val exercises = full?.exercises.orEmpty().sortedBy { it.sessionExercise.position }
+            val own = exercises.firstOrNull { it.sessionExercise.id == set.sessionExerciseId }
+            val sets = own?.sets.orEmpty()
+            when {
+                set.setType == SetType.WARMUP -> startRest(settings.current.warmupRestSeconds)
+                else -> {
+                    val chainRoot = if (set.setType == SetType.DROP) set.parentSetId else set.id
+                    val dropStillOpen = sets.any { it.setType == SetType.DROP && it.parentSetId == chainRoot && !it.isCompleted }
+                    if (dropStillOpen) {
+                        supersetHint.value = null // direkt weiter mit dem nächsten Drop
+                    } else {
+                        restAfterRound(exercises, set.sessionExerciseId, own)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun restAfterRound(
+        exercises: List<de.gymtracker.data.db.entity.SessionExerciseWithSets>,
+        justCompletedId: Long,
+        own: de.gymtracker.data.db.entity.SessionExerciseWithSets?,
+    ) {
+        val group = own?.sessionExercise?.supersetGroup
+        if (group == null) {
+            supersetHint.value = null
+            startRest(restSeconds.value)
+            return
+        }
+        val members = exercises.filter { it.sessionExercise.supersetGroup == group }
+        val step = Superset.afterSet(
+            members.map { m ->
+                val working = m.sets.filter { it.setType == SetType.WORKING }
+                SupersetMember(m.sessionExercise.id, working.count { it.isCompleted }, working.size)
+            },
+            justCompletedId,
+        )
+        supersetHint.value = step.nextId?.let { id -> members.firstOrNull { it.sessionExercise.id == id }?.exercise?.name?.let { "Weiter mit: $it" } }
+        if (step.startRest) startRest(restSeconds.value) else stopRest()
+    }
+
+    fun deleteSet(set: LoggedSetEntity) {
+        viewModelScope.launch { repo.deleteSet(set) }
+    }
+
+    fun deleteExercise(se: SessionExerciseEntity) {
+        viewModelScope.launch { repo.deleteSessionExercise(se) }
+    }
+
+    fun updateExerciseNotes(se: SessionExerciseEntity, notes: String) {
+        viewModelScope.launch { repo.updateSessionExercise(se.copy(notes = notes)) }
+    }
+
+    fun updateSessionNotes(notes: String) {
+        val s = session.value?.session ?: return
+        viewModelScope.launch { repo.updateSession(s.copy(notes = notes)) }
+    }
+
+    fun finish(onDone: (FinishResult) -> Unit) {
+        viewModelScope.launch {
+            val id = repo.runningSessionId() ?: return@launch
+            stopRest()
+            onDone(repo.finish(id, Instant.now()))
+        }
+    }
+
+    fun discard(onDone: () -> Unit) {
+        viewModelScope.launch {
+            val id = repo.runningSessionId() ?: return@launch
+            stopRest()
+            repo.discard(id)
+            onDone()
+        }
+    }
+
+    // Pausentimer
+
+    fun startRest(seconds: Int) {
+        val state = RestTimerState.start(seconds, System.currentTimeMillis())
+        restTimer.value = state
+        restNotifier.start(state.endAtMs)
+        scheduleRestEnd(state)
+    }
+
+    fun adjustRest(deltaSeconds: Int) {
+        val current = restTimer.value ?: return
+        val state = current.adjust(deltaSeconds, System.currentTimeMillis())
+        restTimer.value = state
+        restNotifier.start(state.endAtMs)
+        scheduleRestEnd(state)
+    }
+
+    fun stopRest() {
+        restJob?.cancel()
+        restTimer.value = null
+        restNotifier.stop()
+    }
+
+    /** Setzt die Standardpause für diese und künftige Trainings. */
+    fun setDefaultRest(seconds: Int) {
+        settings.setRestSeconds(seconds)
+        restSeconds.value = settings.current.restSeconds
+    }
+
+    private fun scheduleRestEnd(state: RestTimerState) {
+        restJob?.cancel()
+        restJob = viewModelScope.launch {
+            delay(state.remainingMs(System.currentTimeMillis()))
+            if (restTimer.value == state) {
+                // Im Hintergrund meldet der Service das Pausenende, sonst vibriert es doppelt.
+                if (AppState.inForeground) haptics.restFinished()
+                // Kurz sichtbar lassen, dann ausblenden.
+                delay(3_000)
+                if (restTimer.value == state) restTimer.value = null
+            }
+        }
+    }
+
+    override fun onCleared() {
+        restJob?.cancel()
+    }
+}
