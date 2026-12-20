@@ -120,7 +120,7 @@ object PhaseDetector {
     }
 
     /** Zeitbasierter 7-Tage-Schnitt (wie [BodyTrend.movingAverage], auf Tagesbasis). */
-    internal fun smoothed(t: List<Long>, v: List<Double>, windowDays: Int = 7): List<Double> {
+    fun smoothed(t: List<Long>, v: List<Double>, windowDays: Int = 7): List<Double> {
         var start = 0
         var sum = 0.0
         return v.indices.map { i ->

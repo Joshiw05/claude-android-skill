@@ -86,7 +86,7 @@ private val leftItems = listOf(
 )
 private val rightItems = listOf(
     BarItem(TopLevelDestination.PROGRESS, listOf("progress")),
-    BarItem(TopLevelDestination.MORE, listOf("more", "exercises", "settings", "body")),
+    BarItem(TopLevelDestination.MORE, listOf("more", "exercises", "settings", "body", "body/analysis")),
 )
 
 @Composable
@@ -202,7 +202,11 @@ fun AppNav() {
                 de.gymtracker.ui.body.BodyDataScreen(
                     onBack = { navController.popBackStack() },
                     onOpenSettings = { navController.navigate(TopLevelDestination.SETTINGS.route) },
+                    onOpenAnalysis = { navController.navigate("body/analysis") },
                 )
+            }
+            composable("body/analysis") {
+                de.gymtracker.ui.body.BodyAnalysisScreen(onBack = { navController.popBackStack() })
             }
             composable(TopLevelDestination.CALENDAR.route) {
                 de.gymtracker.ui.calendar.CalendarScreen(onOpenSession = { navController.navigate("today/session/$it") })
