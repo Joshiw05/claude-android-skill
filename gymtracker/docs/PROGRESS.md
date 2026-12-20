@@ -1,0 +1,569 @@
+# Fortschritt
+
+## Phase 0: Setup (gebaut, Tests grün, Debug-APK)
+Erledigt:
+- Multi-Modul-Projekt `:app` (Compose, Hilt, Navigation) und `:core` (Kotlin JVM).
+- Version Catalog `gradle/libs.versions.toml` (AGP 8.7.3, Kotlin 2.0.21, Compose BOM 2024.12.01, Hilt 2.52).
+- Theme (Material 3, Dynamic Color) und Bottom-Navigation mit fünf Platzhalter-Screens.
+- `:core`: `Muscle`, `BodyRegion`, `SetType`, `RepType`, `Rir` (0 bis 6+), `WeightUnit` samt Unit-Tests.
+- Referenz-Repos geklont, Lizenzstatus in `docs/DATA_SOURCES.md`.
+
+Offen / Hinweise:
+- Build in der Sandbox funktioniert (SDK per scripts/setup_android_sdk.sh, JDK 21, kein JDK-17-Toolchain). Hosts sind freigegeben.
+- Gradle-Wrapper fehlt: in Android Studio öffnen, Gradle-Sync ausführen, ggf. `gradle wrapper`.
+- Launcher-Icon fehlt noch (Android-Standardicon).
+- Versionen im Catalog nicht gegen das Netz geprüft, bei Bedarf in Android Studio aktualisieren.
+
+## Phase 1: Datenmodell (gebaut, alle Tests grün: 9 core + 15 app)
+Erledigt:
+- `:core`: Equipment, MuscleRole, ExerciseCategory, Mechanic, ForceType, ProgramGoal, ProgramSource, ProgressionRule, VolumeWeights.
+- Room-DB v1 mit 14 Tabellen, Schema exportiert nach `app/schemas`.
+- Entities: Exercise + ExerciseMuscle, GymProfile + MachineStack, Program + Focus + Week + Day + PlannedExercise + PlannedSet, WorkoutSession + SessionExercise + LoggedSet + CardioLog.
+- DAOs mit Flows, Relationen, Plan-Duplizieren, Archivieren, exklusiv aktiver Plan, Satz-Historie, Wochenvolumen je Muskel (primär 1.0, sekundär 0.5).
+- Hilt-`DatabaseModule`.
+- Tests: `ConvertersTest`, `DatabaseTest` (11 Fälle, Robolectric).
+
+Entscheidungen:
+- Muskeln als Enum statt Tabelle (fest, übersetzbar, typsicher). Zuordnung über `exercise_muscle` mit Rolle.
+- `SessionExercise` als Zwischenebene: nötig für Übungstausch (`replacedExerciseId`) und Notizen je Übung.
+- Drop-Sets über `parentSetId` (Cascade). Teilwiederholungen in `partialReps`.
+- Übungen mit Plan- oder Logbezug sind gegen Löschen geschützt (RESTRICT), stattdessen archivieren.
+
+Hinweis: Robolectric braucht den Host `gcp.mirrors.maven.org` (freigegeben).
+
+## Phase 2: Übungsdatenbank (gebaut, Tests grün: 16 core + 22 app, Debug-APK)
+Erledigt:
+- Seed: 887 Übungen aus free-exercise-db als `assets/exercises.json`, 1746 Bilder als WebP (480 px, ca. 26 MB) unter `assets/exercises/`.
+- `:core` `SeedMapping`: Muskel-, Equipment- und Kategorie-Mapping. Die Quelle kennt nur "shoulders", der Anteil (vorn/seitlich/hinten) wird aus dem Übungsnamen abgeleitet.
+- Olympic Weightlifting und Strongman sind Kategorie OTHER (Power ist Nicht-Ziel). Powerlifting zählt als STRENGTH.
+- `ExerciseSeeder`: Import beim ersten Start, idempotent, überschreibt keine Nutzeränderungen.
+- UI: Übungsliste (Suche, Filter für Equipment, Muskel, "Nur Kraft"), Detailansicht (Bilder, Muskeln, Ausführung, Video-Link), eigene Übungen anlegen/bearbeiten (Video als Link oder lokale Datei), Archivieren.
+
+Entscheidungen:
+- Übungsnamen bleiben Englisch (Quelle). Deutsche Namen siehe BACKLOG.
+- Bilder liegen in der APK (offline-first), dafür ca. 26 MB größer.
+- Die Schulteranteil-Zuordnung ist eine Heuristik, Einzelfälle per Override korrigierbar (BACKLOG).
+
+## Phase 3: Logging-Kern (gebaut, Tests grün: 24 core + 34 app, Debug-APK)
+Erledigt:
+- `:core`: `WorkoutMath` (Tonnage, Arbeitssätze, Epley-1RM), `NumberInput` (Komma-Eingabe), `TimeFormat`, `RestTimerState`.
+- `WorkoutRepository`: Session starten/fortsetzen, Übung hinzufügen, Sätze mit Vorbefüllung (letzter Satz bzw. letztes Training), Beenden (offene Sätze und leere Übungen werden entfernt, leere Session wird verworfen), Verwerfen.
+- Tab "Training": Start/Fortsetzen, Verlauf (Datum, Dauer, Übungen, Arbeitssätze, Volumen in t), schreibgeschützte Detailansicht, Löschen.
+- Workout-Screen: Session-Uhr, Satzeingabe (kg, Wdh., RIR 0 bis 6+, Abhaken), "Letztes Mal", Satztyp (Arbeit/Aufwärmen/Drop), Teilwiederholungen, Notizen je Übung, Übung aus der Bibliothek hinzufügen, Bildschirm bleibt an.
+- Pausentimer: startet beim Abhaken (Aufwärmsatz 60 s, sonst Standard 60 bis 240 s wählbar), ±15 s, Überspringen, Vibration am Ende.
+
+Entscheidungen:
+- Eingabefelder halten ihren Zustand lokal, damit Tippen nicht von DB-Updates gestört wird.
+- ViewModel greift für Aktionen auf die DB zu statt auf den UI-Zustand (Race beim Hinzufügen einer Übung behoben).
+
+Bekannte Lücken (bewusst verschoben):
+- Pausentimer läuft nur im Vordergrund, kein Foreground-Service/Benachrichtigung (Phase 8).
+- Gewichtsanzeige fest in kg, Umschaltung kg/lb in Phase 10.
+- Drop-Satz-Automatik und Supersatz-Oberfläche folgen in Phase 8.
+- Training aus Plan starten folgt nach Phase 4.
+- UI nicht auf Gerät/Emulator geprüft, nur kompiliert und per ViewModel-/DB-Tests abgesichert.
+
+Nächster Schritt: Phase 4 (Plan-Builder, JSON-Import/Export). Empfohlenes Modell: Sonnet 5.5.
+
+## Phase 4: Pläne (gebaut, Tests grün: 32 core + 46 app, Debug-APK)
+Erledigt:
+- `:core`: `ProgramFile` (Austauschformat v1) mit `ProgramFileValidator` (deutsche Fehlermeldungen), `PlanDefaults` (Standardschema je Ziel und Übungstyp), `ProgramCursor` (nächster Tag, zyklisch).
+- `ProgramJson` (org.json): strikt, falsche Typen und kaputte Dateien ergeben `ParseException` mit verständlicher Meldung.
+- `ProgramRepository`: Plan anlegen, Wochen (leer oder Kopie der letzten) und Tage verwalten, Übungen mit Standardschema hinzufügen, Schema ändern, verschieben, löschen; Duplizieren, Archivieren, Aktivieren, Löschen; Export und Import (Übungen über externalId, dann Name, sonst als eigene Übung angelegt; Import ist atomar); `nextDay()`.
+- `WorkoutRepository.startFromDay`: Session aus Plantag. Gewicht aus Plan-Zielgewicht, sonst letzte Leistung; Wiederholungen aus letzter Leistung, begrenzt auf den geplanten Bereich; alle Sätze offen.
+- UI: Tab "Pläne" (Liste, Aktiv-Markierung, Archiv, Anlegen, Import/Export per Dateiauswahl), Plan-Builder (Wochen, Deload-Markierung, Tage, Übungsauswahl aus der Bibliothek, Schema-Dialog mit Sätzen, Wdh.-Bereich, RIR, Pause, Progression, Superset-Nr., Notiz), Training-Tab mit Karte "Nächstes Training" und Tageswahl.
+
+Entscheidungen:
+- Plan-Import legt immer einen neuen, inaktiven Plan an und überschreibt nichts.
+- Letzte Woche kann nicht gelöscht werden, Wochen- und Tagesindizes bleiben lückenlos.
+- Progression wird im Plan nur als Regel gespeichert, die Berechnung der nächsten Last folgt in Phase 6.
+
+Bekannte Lücken:
+- Schema pro Übung ist einheitlich für alle Sätze (keine einzelnen Sätze mit abweichenden Werten im Builder; das Datenmodell kann es).
+- Fokus-Muskeln sind im Datenmodell und Export vorhanden, aber noch ohne Bearbeitung im Builder (kommt mit dem Generator, Phase 7).
+- Gym-Profil wird beim Start aus Plan noch nicht übergeben (Phase 5).
+- UI nicht auf Gerät/Emulator geprüft.
+
+Nächster Schritt: Phase 5 (Gym-Profile, Gewichtsstapel, Scheibenrechner). Empfohlenes Modell: Sonnet 5.5.
+
+## Phase 5: Gym-Profile und Gewichtsstufen (gebaut, Tests grün: 43 core + 54 app, Debug-APK)
+Erledigt:
+- `:core`: `PlateCalculator` (Scheiben pro Seite, rundet nie über das Ziel, rechnet in 0,01-kg-Einheiten), `GymLoadSpec`/`StackSpec`, `GymLoad` (einstellbare Gewichte je Gerät: Stapel inkl. kombinierbarer Zusatzgewichte, Kurzhantelraster, Langhantel nach Scheiben, Kabel; `snapDown`, `snapNearest`, `next` hoch/runter). Das ist die Grundlage, damit Progressionsvorschläge in Phase 6 auf ladbare Werte fallen.
+- `GymRepository`: Standard-Gym wird beim Start automatisch angelegt, Profile anlegen/ändern/löschen (das letzte bleibt, beim Löschen des Standards rückt ein anderes nach), Stapel je Profil und Übung (höchstens einer, validiert).
+- Sessions speichern das Standard-Gym; wird ein Gym gelöscht, bleiben die Trainings erhalten.
+- UI: Einstellungen → Gym-Profile (Liste, Standard setzen, Anlegen), Profil bearbeiten (Equipment, Stange, SZ-Stange, Scheiben, Kurzhantelbereich, Kabelschritt, Stapelliste), Stapel in der Detailansicht von Maschinen- und Kabelübungen festlegen, Filter "Nur mein Gym" in der Übungsliste und beim Auswählen, Scheibenrechner im Workout (Menü der Übung, mit Plus/Minus auf ladbare Stufen und Farbdarstellung), Gym-Wechsel im Training-Tab.
+
+Entscheidungen:
+- Scheiben werden paarweise in beliebiger Anzahl angenommen (kein Bestand je Scheibe).
+- Kommazahlen mit Leerzeichen als Listentrenner (Komma bleibt Dezimalzeichen).
+- Der Scheibenrechner ist rein informativ und ändert keine Satzwerte.
+
+Bekannte Lücken:
+- Plus/Minus-Schritte direkt im Satzfeld des Workouts fehlen (Raster liegt bereit, UI folgt mit der Progression, Phase 6/8).
+- Stapel lassen sich nur über die Übungsdetails anlegen, nicht aus der Gym-Verwaltung heraus.
+- Plan und Gym sind noch nicht verknüpft (`program.gymProfileId` bleibt ungenutzt).
+- UI nicht auf Gerät/Emulator geprüft.
+
+Nächster Schritt: Phase 6 (Progressionsengine). Empfohlenes Modell: Opus 5.5.
+
+## Phase 6: Progressionsengine (gebaut, Tests grün: 62 core + 59 app, Debug-APK)
+Erledigt:
+- `:core` `ProgressionEngine` mit Begründung je Vorschlag (deutsch):
+  - NONE: letztes Training wiederholen.
+  - LINEAR: alle geplanten Sätze mit ≥ repsMin → eine Gewichtsstufe mehr.
+  - DOUBLE_PROGRESSION: je Satz +1 Wdh. bis repsMax in allen Sätzen, dann Gewicht hoch und zurück auf repsMin.
+  - RIR_AUTOREGULATED: Gewicht aus geschätztem 1RM (Epley mit Wdh. + RIR) für mittlere Ziel-Wdh. und Ziel-RIR, Änderung auf +10 %/−15 % begrenzt; fehlender RIR wird als Ziel-RIR angenommen und so benannt.
+  - Smart-Regeln: RIR deutlich unter Ziel verhindert Steigerung, RIR ≥ Ziel+2 in allen Sätzen erlaubt Doppelschritt; zweimal in Folge unter repsMin beim selben Gewicht → eine Stufe zurück; unvollständige Satzzahl verhindert Gewichtssprung; Stagnation (3 Trainings ohne 1RM-Anstieg ohne zwischenzeitliche Reduktion) → Deload; Deload-Woche laut Plan → ~90 %, halbe Sätze, RIR +2; Körpergewicht → nur Wiederholungen, an der Obergrenze Hinweis auf Zusatzgewicht.
+  - Alle Gewichte über `LoadGrid` (`GymLoadGrid`) auf einstellbare Werte des Gyms bzw. Gerätestapels.
+- `ProgressionService` (App): Plan-Schema, Verlauf abgeschlossener Trainings (nur abgehakte Arbeitssätze), Gym der Session bzw. Standard-Gym, Stapel der Übung, Deload-Markierung der Woche.
+- Start aus Plan befüllt Arbeitssätze mit Vorschlag (festes Zielgewicht im Plan hat Vorrang, Aufwärmsätze bleiben, Deload kürzt Arbeitssätze).
+- Workout: Zeile "Smart Progression" je geplanter Übung (Aktion, Gewicht × Wdh., RIR), Antippen zeigt die Begründung.
+
+Entscheidungen:
+- Vorschläge werden nicht gespeichert, sondern aus dem Verlauf berechnet (keine DB-Migration nötig, immer aktuell).
+- Freie Trainings ohne Plan bekommen weiterhin "Letztes Mal" statt eines Vorschlags.
+- Der beim Start vorbefüllte RIR zählt als gemeldet, wenn er nicht geändert wird.
+
+Bekannte Lücken:
+- Keine Schaltfläche "Vorschlag übernehmen" während des Trainings (Eingabefelder halten lokalen Zustand; kommt mit der Satz-Überarbeitung in Phase 8).
+- Kein Vorschlag für frei hinzugefügte Übungen.
+- UI nicht auf Gerät/Emulator geprüft.
+
+Nächster Schritt: Phase 7 (Plan-Generator). Empfohlenes Modell: Opus 5.5.
+
+## Phase 7: Plan-Generator (gebaut, Tests grün: 75 core + 60 app, Debug-APK)
+Erledigt:
+- `:core` `PatternCatalog`: 20 Bewegungsmuster, kuratierte Rangfolge gängiger Übungen je Muster (free-exercise-db-IDs, inkl. Kurzhantel-/Körpergewicht-Alternativen), Heuristik für eigene bzw. nicht gelistete Übungen (nachrangig, unsichere ausgeschlossen).
+- `:core` `PlanGenerator`:
+  - Split nach Tagen: 2–3 Ganzkörper, 4 Ober/Unter, 5 Ober/Unter + Push/Pull/Beine, 6 Push/Pull/Beine ×2.
+  - Übungen nur aus dem Equipment des Gyms; Hauptübungen wiederholen sich, Neben-/Zusatzübungen wechseln unter gleichwertigen Übungen. Kraft/Powerbuilding nutzen klassisches Kreuzheben, Muskelaufbau RDL.
+  - Satzschema nach Ziel und Rolle (Haupt/Neben/Zusatz), Progressionsregel passend (Kraft-Hauptübungen linear, sonst doppelte Progression).
+  - Zeitbudget je Training (Pause + 40 s pro Satz, 5 min Aufwärmen); zuerst Zubehör außerhalb des Fokus kürzen.
+  - Wochenvolumen je Muskel (primär 1, sekundär 0,5) gegen Zielwerte auffüllen; Fokusmuskeln +50 % und zuerst; neue Zusatzübungen bevorzugt an Tagen mit derselben Körperregion.
+  - Periodisierung: Kraft-Hauptübungen in Wellen 5–6 → 4–5 → 3–4 Wdh. bei RIR 3 → 1; Muskelaufbau über sinkenden RIR, Fokus-Zubehör im letzten Abschnitt +1 Satz; optionale Deload-Woche am Ende (Umsetzung durch die Progressionsengine).
+  - Begründung als Liste (Split, Kürzungen, fehlendes Equipment, Periodisierung, Fokusvolumen geplant/Ziel, Hauptübungen).
+  - Tests auch gegen die echte Seed-Datenbank (volles Gym, Heimgym, nur Bänder, leer).
+- App: "Plan generieren" im Tab Pläne (Ziel, Tage, Dauer, Wochen, Deload, bis zu 3 Fokusmuskeln, aktiv setzen), Speichern als Plan mit Quelle GENERATED, Gym-Verknüpfung und Begründung; Begründung im Plan-Builder ("Warum dieser Plan").
+
+Entscheidungen:
+- Rein regelbasiert und deterministisch (gleiche Eingabe → gleicher Plan), damit nachvollziehbar und testbar.
+- Generierte Pläne sind normale Pläne: frei bearbeitbar, exportierbar, duplizierbar.
+
+Bekannte Lücken:
+- Übungsnamen weiter Englisch (BACKLOG).
+- Kein Neu-Generieren einzelner Übungen ("andere Übung vorschlagen") – passt zum Übungstausch in Phase 8.
+- Volumenziele sind feste Richtwerte, keine persönlichen Landmarks (Einstellungen in Phase 10).
+- UI nicht auf Gerät/Emulator geprüft.
+
+Nächster Schritt: Phase 8 (Aufwärmsätze, Übungstausch, Drop-Sätze, Supersätze, Cardio, Pausentimer im Hintergrund). Empfohlenes Modell: Sonnet 5.5.
+
+## Phase 8: Aufwärmen, Tausch, Drop-/Supersätze, Cardio, Pausen-Service (gebaut, Tests grün, Debug-APK)
+Erledigt:
+- `:core`
+  - `WarmupCalculator`: Rampe aus dem Arbeitsgewicht (Grundübung 40/60/80 % × 8/5/3, ab 100 kg zusätzlich 90 % × 1; Isolation 1 Satz mit 50 %; "schon warm" = früherer Übung mit gleichem Hauptmuskel → nur 1 Satz bzw. keiner). Gewichte auf das einstellbare Raster gerundet, Duplikate und Sätze ≥ 95 % des Arbeitsgewichts entfallen.
+  - `DropSets`: ~20 % weniger, auf Hantelscheiben- bzw. Stapelraster abgerundet, strikt fallend.
+  - `Superset`: Reihenfolge der Übungen, Pause erst nach der Runde, kürzere Übungen werden übersprungen.
+  - `CardioMath` (Tempo, km/h) und `Alternatives` (Ersatzübungen: gleicher Hauptmuskel, ähnliche Bewegung zuerst, nur Equipment des Gyms).
+- Daten: `WorkoutRepository.addWarmups/addWarmupsForAll/addDropSet/swapExercise/applySuggestion/linkSuperset/unlinkSuperset/addCardio/alternatives`.
+  - Tausch ohne abgehakte Sätze ersetzt die Übung an Ort und Stelle; mit abgehakten Sätzen bleiben diese bei der Original-Übung und die offenen wandern zur Ersatzübung direkt dahinter (Supersatz-Gruppe bleibt). Vorschlag aus der Plan-Regel mit der Historie der Ersatzübung.
+  - Training mit nur Cardio wird gespeichert, ein leeres weiterhin verworfen.
+- UI (Training): Menü je Übung (Aufwärmsätze, Übung tauschen mit Alternativen oder Bibliothek, Superset verbinden/lösen), Menü je Satz (Drop-Satz anfügen), "Vorschlag übernehmen" bei Smart Progression, Cardio-Karten und -Dialog, Menü oben (Aufwärmen für alle, Cardio), Superset-Markierung, Hinweisleiste "Weiter mit: …", Meldungen als Snackbar, Verlauf und Session-Detail zeigen Cardio und getauschte Übungen (⇄).
+- Pausenregeln: Aufwärmsatz 60 s; Drop-Kette ohne Pause bis zum letzten Drop; Superset ohne Pause innerhalb der Runde.
+- Pausentimer im Hintergrund: Foreground-Service (`specialUse`) mit Countdown in der Benachrichtigung; am Ende Vibration und Benachrichtigung nur, wenn die App im Hintergrund ist (sonst übernimmt das ViewModel, damit nichts doppelt kommt). Benachrichtigungsberechtigung (Android 13+) wird beim Training-Start einmal erfragt.
+- Tests: 84 core + 81 app (Repository, ViewModel-Pausenregeln, Robolectric für den Service).
+- Flaky Test `PlansViewModelTest.builderAddsPickedExercise…` repariert (Test wartete nicht, bis die kopierte Woche ihre Übungen hatte).
+
+Entscheidungen:
+- Beim Tausch werden offene Aufwärmsätze entfernt (sie gehörten zum alten Gewicht); neu aufwärmen per Menü.
+- Cardio gehört zur Session (keine automatische Programmierung, wie gewünscht).
+
+Bekannte Lücken:
+- Pausen-Service und Benachrichtigungen sind per Robolectric getestet, aber nie auf einem echten Gerät (Herstellerabhängige Energiesparregeln können den Service dennoch beenden).
+- Aufwärmen kennt keine Mobilitäts- oder Aktivierungsübungen (bewusst nicht gewünscht).
+- UI nicht auf Gerät/Emulator geprüft.
+
+Nächster Schritt: Phase 9 (Dashboard, Volumen je Region, Levels-Körperkarte, Verlauf nachträglich bearbeiten). Empfohlenes Modell: Sonnet 5.5.
+
+## Phase 9: Auswertung, Levels-Körperkarte, Historie bearbeiten (gebaut, Tests grün, Debug-APK)
+Erledigt:
+- `:core/stats`
+  - `OneRepMax` (Epley mit RIR-Korrektur: Wdh. + RIR, RIR höchstens 4, nur bis 12 Wdh.), `WeekMath` (Wochen Mo–So in lokaler Zeit, auch über Zeitumstellungen), `VolumeMath` (Muskeln → Regionen), `VolumeLandmarks` (MV/MEV/MAV/MRV je Muskel als Richtwerte, Zonen Erhalt/Aufbau/Hoch/Über Maximum).
+  - `StrengthLevels`: Level 0–5 je Übung aus geschätztem 1RM ÷ Körpergewicht, Level je Muskel = beste Übung, Referenz Männer/Frauen. `Summaries`: Wochenübersicht, Wochenserie, Verlauf je Übung. `BodyMap`: Zuordnung Muskel → Fläche der Körperkarte (höchster Wert gewinnt).
+- Daten: `assets/strength_standards.json` (54 Übungen aus dem Seed, eigene Richtwerte, editierbar), `assets/bodymap.json` (aus `scripts/convert_bodymap.py`, MIT-Hinweis unter der Karte und Lizenztext in den Assets). Neue Abfragen: `strengthSets`, `sessionStats`, `trainedExercises`. `StatsRepository`, `ProfileStore` (Körpergewicht, Referenz in SharedPreferences).
+- UI Tab "Fortschritt" mit vier Bereichen:
+  - Übersicht: diese Woche vs. Vorwoche, Wochenserie, Säulendiagramm der letzten 12 Wochen (Sätze/Volumen/Trainings).
+  - Volumen: Körperkarte, Regionen und Muskeln mit Zone und Landmarks, Wochenwahl.
+  - Levels: Körpergewicht und Referenz, Körperkarte, Level je Muskel mit Fortschritt zur nächsten Schwelle.
+  - Übungen: Verlauf von geschätztem 1RM, höchstem Gewicht und Volumen.
+  - Diagramme zeichnet die App selbst (Compose Canvas), statt Vico; Werte stehen immer auch als Text.
+- Historie: Training nachtragen (Datum, Uhrzeit, Dauer; in der Zukunft und über 24 h abgelehnt), beendete Trainings bearbeiten (Name, Zeiten, Sätze inkl. Typ und RIR, Übungen und Cardio hinzufügen/löschen, Notizen). Sätze zählen, sobald Wiederholungen eingetragen sind; leere Sätze und Übungen entfallen beim Fertigstellen, ein leeres Training wird gelöscht. Änderungen wirken sofort auf Statistik, Levels und Progressionsvorschläge.
+- Tests: 97 core + 96 app, darunter Statistik, Repository, Asset-Konsistenz (alle Übungs-IDs der Standards existieren im Seed, jede Fläche der Körperkarte ist vorhanden), Bearbeiten, ViewModels.
+- Die Körperkarten-Daten wurden zusätzlich als Bild gerendert und geprüft (Vorder-/Rückseite korrekt).
+
+Entscheidungen:
+- Levels sind eine grobe Einordnung, kein wissenschaftlicher Standard; Tabelle und Frauen-Faktoren sind eigene Schätzwerte.
+- Drop-Sätze zählen nicht als zusätzlicher Satz im Wochenvolumen (sie gehören zum Ausgangssatz), Aufwärmsätze auch nicht.
+- Nackenmuskulatur hat keine Standardübung und bleibt grau.
+
+Bekannte Lücken:
+- UI und Diagramme nie auf Gerät/Emulator gesehen (nur kompiliert, ViewModel- und Datenlogik getestet).
+- Standards nur für Übungen mit Seed-ID; eigene Übungen werden nicht gewertet. Kein Editor für die Standards in der App (Datei im Projekt).
+- Volumen-Landmarks fest (Anpassung in Phase 10 geplant). Gewichte in kg (kg/lb in Phase 10).
+
+Nächster Schritt: Phase 10 (Backup/Restore, Einstellungen mit kg/lb, Pausen, Volumen-Landmarks, Barrierefreiheit, Release-Build, Lizenzseite). Empfohlenes Modell: Sonnet 5.5.
+
+## Phase 10: Einstellungen, Backup, Barrierefreiheit, Release (gebaut, Tests grün, signierter Release-APK)
+Erledigt:
+- Einstellungen (`SettingsStore`, SharedPreferences "settings", als Flow; `AppSettings`):
+  - Einheit kg/lb. Gespeichert wird weiter in kg, Anzeige und Eingabe laufen über `WeightUnit.format/parse/formatTonnage` (lb auf halbe Pfund gerundet, damit die kg-Rundung auf 0,01 nicht sichtbar wird). Alle Gewichtsstellen der UI sind umgestellt (Satzeingabe, Historie, Verlauf, Gym-Profile, Stapel, Scheibenrechner, Levels, Körpergewicht). Der Scheibenrechner rechnet in der Anzeigeeinheit, damit lb-Scheiben exakt aufgehen.
+  - Standardpause und Pause nach Aufwärmsätzen (15–900 s, werden gespeichert und vom Workout-ViewModel verwendet).
+  - Gewicht der Nebenmuskeln im Volumen (0–1, Standard 0,5, wirkt auf die Auswertung rückwirkend).
+  - Volumen-Richtwerte MV/MEV/MAV/MRV je Muskel editierbar (Validierung aufsteigend, 0–100), pro Muskel oder komplett zurücksetzbar. Körperkarte und Volumen-Tab nutzen sie.
+- Sicherung/Wiederherstellung (`BackupManager`): ZIP mit `manifest.json`, `gymtracker.db` (nach WAL-Checkpoint), `preferences.json` (nur bekannte Schlüssel und Typen). Speichern/Laden über den Systemdialog (SAF).
+  - Wiederherstellung prüft vorher: ZIP-Struktur und erlaubte Einträge, Größenlimits, App-ID, Format, SQLite-Kopfzeile, `integrity_check`, `user_version`, vorhandene Tabellen und Room-Identity-Hash. Fehler ändern nichts.
+  - Vor dem Überschreiben entsteht `before-restore.zip` im App-Speicher. Danach startet die App neu (Datenbank wird frisch geöffnet).
+  - Nicht enthalten: verlinkte eigene Bilder/Videos (Content-URIs), nur die Verweise.
+  - Nur gleiche Datenbankversion wird akzeptiert. Beim nächsten Schema-Update muss die Prüfung um Migrationen erweitert werden.
+- Barrierefreiheit: Beschreibungen für Menü-Icons, Sucheingabe leeren, Satzfelder (Gewicht, Wiederholungen, RIR, Satz abgeschlossen, Satztyp), Schalter im Generator, Überschriften in den Einstellungen; −/+-Tasten mit Beschriftung; Touch-Flächen mindestens 48 dp; keine festen Schriftgrößen (skaliert mit der Systemschrift). Zonen und Level stehen immer auch als Text neben den Farben.
+- Lizenzseite (Einstellungen > Lizenzen und Quellen) mit free-exercise-db, Körperkarte (voller MIT-Text), Bibliotheken, eigenen Richtwerten und dem Hinweis auf die nur gelesenen Referenzprojekte.
+- Release-Build: Version 1.0.0 (Code 2), nicht debugbar, signiert mit eigenem 4096-Bit-Schlüssel. R8-Verkleinerung ist bewusst AUS (nicht ohne Gerät absicherbar, Gewinn für eine private App klein). Schlüssel liegt außerhalb des Repos (`../signing/`).
+- Tests: 104 core + 115 app, neu u. a. Einheiten, Landmark-Codec, SettingsStore, Backup (Hin- und Rückweg, 8 Ablehnungsfälle), Pausen aus den Einstellungen, Nebenmuskel-Gewichtung.
+
+Entscheidungen:
+- Die Einheit ist reine Anzeige. Fortschrittsvorschläge rechnen weiter in kg und werden auf das Gym-Profil gerundet; wer lb nutzt, gibt die Gym-Profile am besten einmal in lb ein.
+- Release hat eine andere Signatur als frühere Debug-APKs. Ein Update darüber ist nicht möglich (vorher deinstallieren, Daten gehen verloren). Deshalb gibt es zusätzlich ein Debug-APK mit der bisherigen Debug-Signatur.
+
+Bekannte Lücken:
+- UI, Diagramme, Körperkarte, Pausen-Service, Benachrichtigungen und der SAF-Ablauf der Sicherung wurden nie auf Gerät oder Emulator ausgeführt (nur kompiliert, Logik getestet). Einen Fehler dort würde erst ein Gerätetest zeigen.
+- Kein TalkBack-Test auf einem Gerät. Die Diagramme haben Textbeschreibungen, die Bedienung per Screenreader ist aber ungeprüft.
+- Übungsnamen sind englisch (free-exercise-db). Level-Tabellen sind eigene Schätzungen.
+- Der Schlüssel liegt nur in diesem Arbeitsbereich und wird dem Nutzer als Datei übergeben; ohne ihn sind spätere Updates mit gleicher Signatur nicht möglich.
+
+Projektplan (Phasen 0–10) ist damit abgeschlossen.
+
+## Phase 11: Redesign, Gerätekatalog, Animationen, Kalender (gebaut, Tests grün, nie auf Gerät)
+- Theme: dunkles Anthrazit/Navy, Lime-Akzent, runde Karten (`ui/theme`, `AppCard`), an die Anmutung von MacroFactor Workouts angelehnt, aber eigenständig (keine Marken/Assets). Dynamic Color standardmäßig aus.
+- Gerätekatalog: 104 Geräte (Hoist ROC-IT 21, Hammer Strength MTS 12 + Plate-Loaded 35, Gym80 Sygnum 20 + Pure Kraft 16) in `assets/machines.json`, als Übungen geseedet (Seed-Version 2, kein Schema-Update). Filter Hersteller/Linie im Übungs-Tab, Suche nach Name oder Modellnummer. Logik in `:core` (`MachineCatalogIndex`, Tests).
+- Animation: `ExerciseAnimation` blendet Start-/Endbild im Loop (alle Übungen mit Bildern). Gerätedemos zeigen ein ähnliches generisches Gerät und sind so gekennzeichnet. 14 Übungen ohne Bilder bleiben ohne Animation.
+- Kalender: neuer Tab, Monatsraster (`MonthGrid` in `:core`), Tag antippen zeigt die Trainings, Tipp öffnet die Session-Details.
+- Tests: 113 core + 115 app grün (Robolectric via gcp.mirrors.maven.org).
+- Offen: nie auf Gerät gelaufen; 6 Tabs in der Navigation; Bewegungsmuster-Zuordnung der Geräte ist eine Näherung.
+
+## Phase 11b: Automatische Ordner-Sicherung (gebaut, Logik getestet, nie auf Gerät)
+- Entscheidung: Auto-Backup in einen vom Nutzer gewählten Ordner (SAF-Tree, dauerhafte Berechtigung), kein Account, kein Server. Funktioniert mit Google Drive, Nextcloud, Syncthing-Ordnern.
+- `:core` `AutoBackupPlanner` (Dateinamen `gymtracker-auto-yyyyMMdd-HHmmss.zip`, Aufbewahrung, Fälligkeit mit 15 min Toleranz) mit Tests; fasst nur eigene Dateien an.
+- App: `BackupFolder`/`SafBackupFolder`, `AutoBackupStore` (eigene Prefs "autobackup", bewusst nicht in der Sicherung), `AutoBackupRunner` (nutzt `BackupManager.export/restore` unverändert, unvollständige Dateien werden entfernt, Rotation, Mutex), `AutoBackupWorker` + `AutoBackupScheduler` (WorkManager 2.10.0, täglich/wöchentlich periodisch, zusätzlich 2 min nach Ende eines Trainings, entprellt), Einstellungen-Abschnitt "Automatische Sicherung" (Ordner, Intervall, Aufbewahrung 1–30, Status/Fehler, Jetzt sichern, Aus Ordner wiederherstellen).
+- Wiederherstellen aus dem Ordner läuft über die bestehende strenge Prüfung inkl. before-restore.zip; es wird nie automatisch wiederhergestellt.
+- Offen: SAF-Ordner und WorkManager-Ausführung nie auf Gerät getestet; Hersteller-Energiesparmodi (z. B. HyperOS) können periodische Läufe verzögern.
+
+## Phase 12: Health-Connect-Sync (gebaut, Tests grün, nie auf Gerät)
+- Nur Lesen: `READ_WEIGHT`, `READ_BODY_FAT` (Manifest, `<queries>`, Rationale-Activity `ui/health/PermissionsRationaleActivity` und Android-14-Alias `ViewPermissionUsageActivity`, deutscher Datenschutztext).
+- Datenbank 1 -> 2: neue Tabelle `body_metric` (`MIGRATION_1_2`, Schema `app/schemas/.../2.json`, eindeutige `externalId` gegen Duplikate). Migrationstest (`MigrationTest`) baut aus `1.json` eine echte v1-Datenbank.
+- Backup: Sicherungen mit Datenbankversion 1 sind weiter wiederherstellbar. Sicherer Weg: Schema muss exakt dem bekannten v1-Hash entsprechen, die Kopie wird vor dem Austausch mit Room und den Migrationen auf v2 gebracht (Fehler ändern nichts). Neuere Versionen, fremde Schemas und andere Versionen werden abgelehnt. Bei jedem künftigen Schema-Update `LEGACY_IDENTITY_HASHES` und `TABLES_ADDED_AFTER` in `BackupManager` ergänzen.
+- Sync (`HealthSyncRepository`, hinter `HealthConnectGateway`): erster Lauf 365 Tage, danach seit dem letzten Sync minus 2 Tage, paginiert; unplausible Werte (Gewicht 20 bis 400 kg, Körperfett 1 bis 75 %) werden verworfen; Logik rein in `:core` (`BodyMetrics`). Sync manuell (Einstellungen > Health Connect) und beim App-Start, wenn schon freigegeben (kein Dialog).
+- Gewichtsübernahme (Schalter, Standard an): Das Profilgewicht für die Levels wird nur durch eine NEUERE Messung ersetzt; eine neuere manuelle Eingabe bleibt. Quelle und Datum werden angezeigt (Einstellungen, Fortschritt > Körperdaten). Nach einer Wiederherstellung fehlen Zeitpunkt und Quelle des Gewichts (nicht im Backup), eine neuere Messung kann es dann ersetzen.
+- Dashboard-Gewichtstrend zeigt die letzten 7 Messungen, Körperfett steht im Fortschritt (Körperdaten-Karte).
+- Build-Änderung: `androidx.health.connect:connect-client` 1.1.0 verlangt AGP >= 8.9.1 und compileSdk 36. AGP 8.7.3 -> 8.9.1, compileSdk 35 -> 36 (targetSdk bleibt 35). SDK-Plattform 36 installiert.
+- Tests: `BodyMetricsTest` (core), `HealthSyncRepositoryTest` (Fake-Gateway), `MigrationTest`, zwei neue Backup-Tests; app 140, core 127 grün.
+- Nie auf Gerät gelaufen: Health-Connect-Verfügbarkeit, Berechtigungsdialog, echte Lesezugriffe, Rationale-Activity, UI-Abschnitt. Die Sandbox hat kein Health Connect, getestet wird nur gegen ein Fake.
+
+## Phase 13: Designsprache, Übungsleiste im Training, eigene 2D-Geräteanimationen (gebaut, Tests grün, nie auf Gerät)
+- Designsprache nach Joshuas Referenzbildern (MacroFactor Workouts, nur nachempfunden): Hell (#F5F5F5, weiße Karten) und Dunkel (#1E1E1E, Karten #2A2A2A), Koralle als Akzent, Grün/Violett für Gewicht und Trends, runde Pills, weiße Primärbuttons im Dunkelmodus. Navigation mit 5 Einträgen: Dashboard, Workout, rundes "+" (Training fortsetzen/starten), Levels, Mehr (Übungen, Kalender, Einstellungen).
+- Dashboard: Karten "Insights & Analytics" (Sätze der letzten 7 Trainings, Gewichtstrend) und "Gewohnheiten" (Trainings der letzten 30 Tage), Logik in `:core` (`DashboardStats`).
+- Workout-Screen: Leiste oben mit allen Übungen des Trainingstags (Vorschau, aktive animiert, erledigte mit Haken, "+" zum Hinzufügen); Tippen wechselt die Übung. Darunter Name, "Satz x von y", Chips (Info, Aufwärmen, Tauschen, Notiz), Satztabelle mit RIR-Farben. Alle bisherigen Werkzeuge bleiben erreichbar.
+- Eigene 2D-Ausführungsanimationen für alle 104 Geräte: 38 Bewegungsmuster (`MotionLibrary`) mit Strichfigur am vereinfachten Gerät, Seitenansicht per Zweigelenk-IK (Gliedmaßen bleiben gleich lang) oder Vorderansicht für seitliche Bewegungen (Abduktoren, Seitheben, Butterfly, Reverse Fly, Kabelzug, Rotation). Arbeitende Körperpartie in Koralle, Gewichtsturm hebt sich mit (nur Stapelgeräte). Gezeichnet mit Compose Canvas (`MotionAnimation`), keine fremden Bilder. Tests prüfen, dass jedes Muster im Katalog eine Animation hat, Gliedmaßenlängen und Zeichenbereich; ein Test schreibt `core/build/motion-preview.png` zur Sichtprüfung.
+- Version 1.1.0 (Code 3).
+- Offen: alles nie auf Gerät gelaufen. Die Figuren sind schematisch (Strichmännchen, keine Gerätefotos). Freie-Gewichte-Übungen behalten den Start-/Endbild-Wechsel aus free-exercise-db.
+
+## Phase 13b: Fixes nach dem ersten Gerätetest (gebaut, Tests grün)
+- Gewichtstrend-Karte führt jetzt zum neuen Screen "Körperdaten" (Verlauf mit 7-Tage-Schnitt, Körperfett, Messungsliste, Gewicht eintragen/löschen, Zeitraum 30 T/90 T/1 J/Alles; Logik `BodyTrend` in `:core`). Auch über Mehr > Körperdaten erreichbar.
+- Ausnahmslos Strichfiguren: Alle Fotos (free-exercise-db-Bilder) sind aus App und APK entfernt. 30 weitere eigene Bewegungsmuster für freie Gewichte, Kabel, Körpergewicht und Cardio (`FreeMotions`), Gewicht in der Hand passend zum Equipment (Langhantel, SZ, Kurzhantel, Kettlebell, Kabel, Band). `MotionResolver` ordnet jeder Übung (auch eigenen) über Name, Equipment, Kategorie und Hauptmuskel ein Muster zu, immer mit Ergebnis. Test: alle 887 Seed-Übungen und 104 Geräte bekommen eine Animation (`core/build/motion-mapping.txt` zur Prüfung).
+- Ursache der grauen aktiven Kachel: Die Bild-Überblendung hatte innen keine Größe (matchParentSize in Crossfade) und blieb leer; entfällt mit den Strichfiguren.
+- Version 1.1.1 (Code 4).
+
+## Phase 13c: Training-Screen nach Gerätetest 2 (gebaut, Tests grün, nie auf Gerät)
+- Pausenleiste unten entfernt. Der Pausentimer oben zeigt die Standardpause; Tippen öffnet ein Menü: Dauer wählen (1:00 bis 4:00, wird neue Standardpause) und starten, bei laufender Pause -15 s, +15 s, Überspringen.
+- Farbmarkierungen (`WorkoutMarks`): jede Supersatz-Gruppe hat eine eigene Farbe (Rahmen, Buchstaben-Badge und Fortschrittsbalken in der Übungsleiste, farbiges Label "Supersatz A" an der Übung). Aufwärmsätze (W) gelb-orange, Dropsätze (D) rot als gefüllter Kreis mit Rand. Cardio-Einträge mit grünem Symbol.
+- "+" in der Navigation öffnet eine Auswahl (`StartWorkoutSheet`, Logik `StartChoices` mit Test): nächster Plantag (markiert), übrige Tage der aktuellen Planwoche, freies Training, Plan wechseln. Läuft schon ein Training, wird nur "fortsetzen" angeboten (es kann nur eine Session laufen).
+- Version 1.1.2 (Code 5). App 146 Tests grün (ein bekannter flakiger Test in `WorkoutViewModelTest` lief beim Wiederholen grün).
+
+## Phase 14: Deutsche Übungsnamen, Bilder im Trainingsplan (gebaut, Tests grün, nie auf Gerät)
+- Eigene Übersetzung aller 887 Übungsnamen (free-exercise-db) und der 97 Gerätenamen ins Deutsche (`assets/exercise_names_de.json`). 54 Namen bleiben bewusst englisch, weil sie im Studio so heißen (Burpees, Face Pull, Good Morning …).
+- Datenbank 2 -> 3: neue Spalte `exercise.nameEn` (`MIGRATION_2_3`, Schema `3.json`). Angezeigt wird der deutsche Name; die Suche trifft deutschen und englischen Namen, auch Programm-Import per Name.
+- Update bestehender Installationen (`SEED_VERSION = 3`, Logik `SeedNames` in `:core` mit Tests): Übungen mit unverändertem englischem Namen werden umbenannt, vom Nutzer umbenannte behalten ihren Namen und bekommen nur den englischen Namen für die Suche. Verlauf und Pläne bleiben (gleiche IDs).
+- Animationen, Plan-Generator und Übungstausch ordnen weiter über den englischen Namen ein (`matchName`), die Übersetzung ändert also nichts an der Zuordnung.
+- Sicherungen mit Datenbankversion 2 sind weiter wiederherstellbar (`LEGACY_IDENTITY_HASHES`).
+- Trainingsplan-Ansicht (Plan bearbeiten): jede Übung mit Strichfigur (Startpose) links.
+- Ausführungshinweise (instructions) der free-exercise-db bleiben englisch; siehe BACKLOG.
+- Version 1.1.3 (Code 6). core 140, app 148 Tests grün (zwei bekannte wacklige Tests liefen beim Wiederholen grün).
+
+## Phase 14b: Feedback aus Gerätetest 3 (gebaut, Tests grün, nie auf Gerät)
+- RIR standardmäßig ausgeblendet (Satztabelle, Smart-Progression-Zeile); Schalter "RIR anzeigen" in den Einstellungen. Pausenzeiten in Plänen ebenfalls per Schalter (Standard aus).
+- Pausen standardmäßig aus: Der Timer oben zeigt "Aus"; im Menü "Pausen einschalten" gilt nur für das laufende Training (`restEnabledSessionId`). Erst dann starten Pausen automatisch nach einem Satz.
+- Aufwärmen-Chip entfernt; Aufwärmsätze bleiben über den Satztyp (W) wählbar.
+- Verlauf je Übung: letzte 10 Trainingstage mit allen Arbeitssätzen und Top-Satz (`ExerciseDay` aus `workingSetHistory`), als Chip "Verlauf" im Training und als Karte in den Übungsdetails. Dort steht auch der englische Name.
+- Grauer leerer Screen nach "Beenden" behoben: `onClose` kam zweimal (Beenden und Session-Ende) und hat auch das Dashboard vom Back-Stack genommen. Jetzt nur, solange das Training oben liegt.
+- "Skull Crushers liegend mit SZ-Stange (Stirndrücken)" als Name der EZ-Bar-Skullcrusher-Übung; Suche ignoriert Leerzeichen und Bindestriche ("skull crusher" findet "Skullcrusher"). Bestehende Installationen werden über `previous` in der Übersetzungsdatei umbenannt (`SEED_VERSION = 4`).
+- Tausch-Schnellübersicht zeigt Strichfiguren.
+- Butterfly: neues Bewegungsmuster `fly_straight` (gestreckte Arme, Griffe) neben `fly` (Polster, angewinkelt). Gym80 3022, Hoist RS-2302, Hammer Strength Super Fly und die freie "Butterfly" gestreckt, Gym80 3021 angewinkelt; Namen zeigen "Arme gestreckt/angewinkelt", Hinweise passend.
+- Version 1.1.4 (Code 7).
+
+## Phase 14c: Verlauf mit Bildern, Übungs-Browser (gebaut, Tests grün, nie auf Gerät)
+- Training im Verlauf (Session-Details): jede Übung mit Strichfigur; RIR dort nur, wenn "RIR anzeigen" an ist.
+- Übungs-Browser (`ExerciseBrowserScreen`, Route `exercises/browse`, über Mehr > Übungen): Kacheln je Muskel, nach Körperpartie gruppiert, mit Strichfigur und Anzahl; Tippen öffnet die Liste mit vorausgewähltem Muskel (`exercises/muscle/{muscle}`). Oben "Alle Übungen durchsuchen".
+- Import-Datei für Joshuas Trainingswoche aus der anderen App erstellt (`plaene/trainingswoche-brust-ruecken-beine.json`, nur in den Projektdateien, nicht im Repo) und per Test gegen den Importer geprüft.
+- Version 1.1.5 (Code 8). core 141, app 149 Tests grün.
+
+## Phase 14d: Feedback Gerätetest 4 (gebaut, Tests grün, nie auf Gerät)
+- Gym80 3014 (Brust-Crossover-Maschine) korrigiert: eigenes Muster `chest_lever_seated` (seitlich auf dem Sitz, einarmig, Hebelarm schwenkt den Griff vor die Brust) statt Kabel-Crossover; Name "(einarmig, sitzend)", Hinweise angepasst. Vorlage war ein Foto des Geräts, übernommen wurde nur die Bewegung.
+- Levels: Reiter Übersicht/Volumen/Levels/Übungen per Wischen wechselbar (`HorizontalPager`).
+- Untere Leiste: Tipp führt immer zur Hauptseite des Bereichs, auch aus Untermenüs (kein Wiederherstellen des Unterscreens mehr).
+- Übungs-Browser bleibt unter Mehr > Übungen (nicht in der Leiste, auf Joshuas Wunsch).
+- Version 1.1.6 (Code 9). core 141, app 149 Tests grün.
+
+## Phase 14e: Health Connect gesamter Verlauf (gebaut, Tests grün, nie auf Gerät)
+- Ursache: Health Connect gibt ohne die Berechtigung `READ_HEALTH_DATA_HISTORY` nur Daten der letzten 30 Tage vor der Freigabe heraus.
+- Manifest fordert `android.permission.health.READ_HEALTH_DATA_HISTORY` an; sie wird nur angefragt, wenn Health Connect das Feature meldet (`FEATURE_READ_HEALTH_DATA_HISTORY`).
+- Sobald sie erteilt ist, liest der nächste Sync einmalig den gesamten Verlauf (30 Jahre zurück, `BodyMetrics.FULL_HISTORY_DAYS`), danach wieder inkrementell. Einstellungen zeigen "Gesamten Verlauf freigeben", solange sie fehlt.
+- Tests: `BodyMetricsTest` (Fenster), `HealthSyncRepositoryTest` (einmal voll, dann inkrementell). core 142, app 150 grün.
+- Version 1.1.7 (Code 10). Nie auf Gerät: ob Health Connect auf Joshuas Handy das Verlaufs-Feature anbietet, ist ungeprüft.
+
+## Phase 14f – Plan-Editor, Muskel-Unterkategorien (1.1.8)
+- Plan-Editor neu: Tage als einklappbare Abschnitte (Name, Anzahl Übungen, Menü Umbenennen/Löschen),
+  jede Übung ist ein eigenes Lazy-Item mit stabilem Key (vorher alle Übungen eines Tages in einer Karte).
+  Kompakte Zeile: Strichfigur 44 dp, Name max. 2 Zeilen, "2×8 · Supersatz A"; RIR und Pause nur mit den
+  Einstellungen "RIR anzeigen" / "Pausenzeiten anzeigen". Hoch/Runter/Entfernen im Zeilenmenü.
+- Performance: `MotionAnimation` merkt sich Frame und Farbtabelle (vorher bei jedem Zeichnen neu berechnet);
+  Bewegungsmuster je Übung werden im `PlanDisplayViewModel` gecacht.
+- `MuscleSubgroup` (core, getestet): obere/mittlere/untere Brust, Bizeps langer/kurzer Kopf/Brachialis,
+  Trizeps langer/seitlicher Kopf, oberer/unterer/seitlicher Bauch. Heuristik über den Übungsnamen.
+  Übungsauswahl: nach Wahl des Hauptmuskels erscheint eine zweite Chip-Reihe mit den Unterkategorien.
+- Gym80 3014 heißt jetzt "Brust-Crossover-Maschine (beidarmig, sitzend)", Hinweise angepasst, SEED_VERSION 5.
+- Tests: core 145 / app 150 grün, assembleDebug OK. Nicht auf einem Gerät ausgeführt.
+
+## Phase 14g – Animationen, Körperdiagramm, Performance, Plan-Werte (1.1.9)
+- Alle 71 Bewegungsmuster als Kontaktbogen gerendert und gesichtet. Korrigiert: Gym80 3014 (jetzt Frontansicht,
+  beidarmiger Bogen statt unlesbarer Seitenansicht), Maschinen-Dips (Ellbogen nach hinten), Kabel-Crossover
+  (Hände treffen sich vor dem Bauch), Reverse Butterfly (Start auf Brusthöhe), Barren-Dips (frei hängend),
+  neues Muster Bank-Dips, Hip Thrust mit Bank unter den Schultern, neues Muster Kabelcurl liegend.
+- Körperdaten-Diagramm: runde Zwischenwerte (Y) und vier Datumsmarken (X) über `ChartAxis` (core, getestet);
+  Antippen/Wischen wählt den nächsten Messpunkt und zeigt Datum, Wert und 7-Tage-Schnitt.
+- Performance: compose-rules (ktlint, nur als Prüfwerkzeug, nicht in der App) über die App laufen lassen;
+  Autoboxing-Funde behoben. `MachineCatalog.motionFor` cacht jetzt (wurde bei jeder Neuzusammensetzung neu
+  aufgelöst, im Workout jede Sekunde). Neuer Build-Typ `fast`: wie Release, nicht debugbar, mit Baseline-Profil der
+  Bibliotheken, signiert mit dem Debug-Schlüssel (installiert sich als Update über die Debug-App).
+- `Lying_Cable_Curl` heißt "Cable Curls liegend mit SZ-Stange (Kabelcurl auf der Bank)", eigene Strichfigur;
+  Suche toleriert englische Mehrzahl ("curls"). SEED_VERSION 6.
+- Neue Planübungen: 2 Sätze, 8–12 Wdh., RIR 0, Pause 0, doppelte Progression (`PlanDefaults.MANUAL`).
+  Plan-Editor: "Werte für alle Übungen" (ganzer Plan oder nur diese Woche), Supersätze und Notizen bleiben.
+- Tests: core 148 / app 152 grün, assembleDebug und assembleFast OK. Nicht auf einem Gerät ausgeführt.
+
+## Phase 15 – Erstes Major Release 2.0.0 "Stickpump"
+- App-Name "Stickpump" (Launcher und sichtbare Texte), eigenes Icon: adaptiv (Vordergrund + #14161A),
+  rund und monochrom (Android 13 Themed Icons), PNG-mipmaps in allen Dichten aus `branding/stickpump-final/`.
+- Paket-ID bleibt `de.gymtracker`, damit sich 2.0.0 als Update installiert und alle Daten erhalten bleiben.
+  Interne Bezeichner (Klassen, Datenformate wie `"app": "GymTracker"` in Plan-Dateien) bleiben für Kompatibilität.
+- Version 2.0.0 (Code 13). Tests: core 148 / app 152 grün, assembleDebug und assembleFast OK.
+  Nicht auf einem Gerät ausgeführt.
+
+## Phase 15b – Vereinfachte Übungsauswahl, Startseite (2.1.0)
+- `ExerciseGrouping` (core, getestet): fasst Übungen zu Grundübungen zusammen. Stange, Hantelart, Griff,
+  Attachment und bei Maschinen der Hersteller (Hoist, Hammer Strength, Gym80) sind Varianten; Bewegung,
+  Position und Station (Kabelzug, Maschine) bleiben in der Grundübung. Maschinen gruppieren über ihr Bewegungsmuster
+  (z. B. alle Brustpressen unter "Brustpresse"). 619 Kraftübungen → 479 Grundübungen (ohne Gerätekatalog).
+- Übungsauswahl: Liste der Grundübungen, Antippen öffnet das Untermenü "Welche Maschine/Variante/welches Attachment".
+  Fehlende Attachments (Kabelzug: gerade Stange, SZ, Seil, V-Griff, Einzelgriff) bzw. Hantelarten lassen sich dort
+  als eigene Übung anlegen. Bild antippen: vergrößerte Vorschau mit laufender Animation.
+- Filter neu gegliedert: eine Zeile mit vier farbigen Gruppen (Muskel koralle, Gerät violett, Hersteller grün,
+  Anzeige grau), jede öffnet ein Blatt; Muskeln nach Körperregion, Unterkategorien direkt unter dem Muskel.
+- Kabelcurl liegend: zwei Muster (tiefer Zug Richtung Füße, hoher Zug über Kopf), Namen als Varianten
+  "Bizepscurl liegend am Kabelzug". SEED_VERSION 7.
+- Startseite: doppelte "Workouts"-Karte entfernt. Reihenfolge jetzt Nächstes Training, Überblick
+  (Trainings der letzten 30 Tage + Gewichtstrend), Verlauf.
+- Tests: core 153 / app 153 grün (zwei bekannte Wackeltests im Einzellauf grün). Nicht auf einem Gerät ausgeführt.
+
+## Phase 16a – Rekorde, letzte Werte als Eingabehilfe, Trainings-Benachrichtigung (gebaut, Tests grün, nie auf Gerät)
+- Rekorde: `Records` (core, getestet) erkennt neue Bestwerte je Übung: geschätztes 1RM (bestehende Epley-Schätzung
+  aus `OneRepMax`), schwerstes Gewicht, meiste Wdh. mit genau diesem Gewicht (auch Körpergewicht), größtes Satzvolumen.
+  Nur abgehakte Arbeitssätze zählen (keine Aufwärm-/Drop-Sätze); ein Rekord braucht einen Vorwert, Gleichstand zählt nicht.
+- Keine Schemaänderung: Rekorde werden aus der Satzhistorie berechnet (`SessionDao.recordSets`/`recordSetsOf`).
+- Training: abgehakter Satz mit neuem Rekord bekommt ein kleines Pokal-Symbol am Satzkreis; Antippen nennt die Rekordarten.
+  Wieder öffnen nimmt es weg.
+- Fortschritt: neuer Reiter "Rekorde" (neueste zuerst, Filter je Rekordart, Übung, neuer und alter Wert, Datum).
+- Satztabelle: leere Gewicht-/Wdh.-Felder zeigen den Wert vom letzten Mal (gleicher Arbeitssatz) grau als Platzhalter;
+  die "Auto"-Zelle zeigt "Übernehmen", solange der Satz offen ist und abweicht; ein Tipp füllt beide Werte.
+  Smart-Progression-Vorschlag bleibt unverändert.
+- Benachrichtigung: `RestTimerService` zeigt während des ganzen Trainings eine dauerhafte Benachrichtigung
+  (aktuelle Übung, "Satz 3/4 · 80 kg × 8", während der Pause Countdown per Chronometer, sonst Trainingszeit).
+  Pausenende im Hintergrund weiterhin mit Vibration und Hinweis; der Service läuft danach weiter und endet mit
+  Beenden/Verwerfen. Tippen öffnet die App direkt im laufenden Training (Extra → `AppState.openWorkoutRequest` → AppNav).
+  POST_NOTIFICATIONS wurde schon beim Trainingsstart abgefragt (API 33+), unverändert.
+- Offen/Einschränkung: Die Benachrichtigung wird vom `WorkoutViewModel` aktualisiert. Verlässt man den Trainings-Screen,
+  bleibt sie mit dem letzten Stand stehen, bis man zurückkehrt. Nur auf einem Gerät prüfbar: Aussehen, Countdown,
+  Tippen ins Training, Verhalten im Hintergrund/bei gesperrtem Bildschirm (Android 12+ Startbeschränkungen).
+- Tests: `RecordsTest` (10), `WorkoutBannerTest` (3), `RestTimerServiceTest` angepasst (5), je ein neuer Test in
+  `StatsRepositoryTest` und `WorkoutViewModelTest`.
+
+## Phase 16b – CSV, Health Connect schreiben, Programmvorlagen, Erholung (Branch feat-data, gebaut, Tests grün, nie auf Gerät)
+- **CSV-Export/-Import (A3):** Einstellungen > Daten: "Als CSV exportieren" (ganzer Verlauf, ein Satz pro Zeile:
+  date, workout_name, exercise, set_index, set_type, weight_kg, reps, rir, notes; über den Speicherzugriffsdialog) und
+  "CSV importieren" für Exporte aus Strong (Komma- und Semikolon-Variante, mit/ohne `Weight Unit`, Set Order W/D/F)
+  und Hevy (`weight_kg` oder `weight_lbs`, set_type warmup/dropset/failure). Parser in `core/io` (RFC 4180, BOM,
+  Datumsformate, Dezimalkomma, lb→kg), RPE → RIR = 10 − RPE (gerundet, 0..6). Übungen über deutschen/englischen Namen
+  (ohne Groß-/Kleinschreibung, Strong-Form "Bench Press (Barbell)" → "Barbell Bench Press"), unbekannte werden eigene
+  Übungen (Equipment aus dem Namen geraten, ohne Muskeln). Trainings mit gleichem Start und Namen werden übersprungen.
+  Zusammenfassung: Trainings, Sätze, neue Übungen, Duplikate, ausgelassene Zeilen (Cardio/Zeit), angenommene Einheit.
+  Ohne Einheit in der Datei gilt die App-Einheit. Importierte Trainings sind `isBackfilled`.
+- **Health Connect schreiben (B3):** Schalter "Trainings nach Health Connect schreiben" (Standard aus). Beendete Trainings
+  → `ExerciseSessionRecord` (Krafttraining, Titel = Trainingsname, Start/Ende), clientRecordId `stickpump-workout-<id>`,
+  Version = Ende in ms (Änderungen überschreiben). Beim ersten Einschalten die letzten 30 Tage, danach alles seit dem
+  letzten Schreiben; ausgelöst beim App-Start und nach jedem beendeten Training (`GymTrackerApp`). Manifest:
+  `WRITE_EXERCISE`. Datenschutztext angepasst.
+  Für das Onboarding: `rememberHealthConnectSetup(onResult)` in `ui/settings/HealthConnectSection.kt` fragt alle
+  Berechtigungen auf einmal an (lesen, Verlauf, Trainings schreiben), startet bei Lesefreigabe den Sync und schaltet bei
+  Schreibfreigabe den Schalter ein; Ergebnis `HealthSetupResult(available, readGranted, writeGranted)`.
+- **Programmvorlagen (B4):** Pläne > "Vorlage wählen": Ganzkörper für Anfänger (3×), Oberkörper/Unterkörper (4×),
+  Push/Pull/Beine (6×), Kraftblock 5/3/1-Stil (4×, 3 Wochen, Deload-Woche nur per Häkchen). Liste mit Level und
+  Kurzbeschreibung; Anlegen über `ProgramRepository.createFromTemplate`, fehlende Übungen werden ausgelassen und im
+  Plan vermerkt. Pause = App-Standard, Progression Doppelt (Hauptübungen im Kraftblock: keine automatische, Gewicht
+  über das Trainingsmaximum). Glossar: "Trainingsmaximum". Core-Test prüft alle IDs gegen `exercises.json`.
+- **Erholung (B5):** Levels-Körperkarte mit Umschalter Level/Erholung. Ermüdung je Muskel aus Arbeitssätzen der letzten
+  7 Tage (primär 1, sekundär mit dem Faktor aus den Einstellungen), linearer Abbau über 72 h (große Muskeln), 60 h
+  (mittlere), 48 h (kleine); normiert auf 6 Sätze. Rot ≥ 0,5 ermüdet, gelb ≥ 0,15, grün erholt, grau ohne Satz in 7 Tagen.
+  Legende und Liste der ermüdeten Muskeln mit "erholt in ca. X h".
+- Keine Room-Schemaänderung (nur neue Abfragen). Versionsnummer unverändert.
+- Nicht auf einem Gerät geprüft: Dateiauswahl/Speichern per SAF, echte Strong-/Hevy-Dateien, Health-Connect-Dialog und
+  Schreiben, Darstellung der Vorlagen-Auswahl und der Erholungskarte.
+
+## Phase 17 – Anfänger-Logik, Glossar, Onboarding, Animationen (2.2.0, gebaut, Tests grün, nie auf Gerät)
+- Plan-Generator: `Experience` (Anfänger/Fortgeschritten). Anfänger: Ganzkörper bis 3 Tage, sonst Ober/Unter im Wechsel, höchstens 5 Slots
+  (Auffüllen bis 6 Übungen), geführte Übungen zuerst (`PatternCatalog.beginnerPreferred`, `advancedOnly` nur ohne Alternative),
+  3/3/2 Sätze, RIR 2, Doppelte Progression, kein Wellenmodell, ca. 70 % Volumen.
+- Deload ist standardmäßig aus (`GeneratorInput.deload = false`); im Generator "zusätzliche" Woche am Ende.
+- Glossar in `:core` (`GlossaryTerm`, höchstens zwei Sätze je Begriff) und `InfoButton`/`LabelWithInfo`: Generator, Satzschema-Dialoge
+  (RIR, Wdh.-Bereich, Pause, Supersatz, Progression), Satztabelle (RIR), Fortschritt (Arbeitssatz, Volumen, geschätztes 1RM).
+- Onboarding beim Erststart (`ui/onboarding`): Begrüßung mit Animation, Plan (Erfahrung, Ziel, Tage, Dauer), Health Connect
+  (`rememberHealthConnectSetup`), Sicherung (Android-Sicherung im Google-Konto mit Link zu den Einstellungen, eigener Ordner per SAF).
+  Bestehende Installationen mit Plänen oder Trainings sehen es nie. Backup-Regeln: `autobackup.xml` (Ordnerfreigabe) wird nicht
+  in die Android-Sicherung übernommen.
+- App-Animationen: Material-Motion-Übergänge (`NavMotion`), `animateItem` in Listen, Satz-Abschluss mit Farbblende und federndem Haken.
+- Strichfiguren: Tempo mit Haltephasen und kubischem Easing, Bodenschatten, Schein auf den arbeitenden Gliedmaßen, Bewegungsspur;
+  Phase wird erst beim Zeichnen gelesen (keine Recomposition pro Bild). Korrigiert: Curl und Trizepsdrücken (Ellbogen fix),
+  Frontheben (Arm gestreckt), Kickback (Oberarm am Rumpf), Bankdrücken (Startposition).
+- Referenz-Repos (nur Konzepte): hammaadworks/stickfit, android/compose-samples, android/snippets.
+
+## Phase 18a – Maschinen, ROC-IT, Varianten, Bank (Branch feat-motion, `:core` getestet, App kompiliert, nie auf Gerät)
+- **Herstellerabgleich** (Recherche Hammer Strength, Hoist, Gym80; Quellen in `docs/DATA_SOURCES.md`): neue Gerätemuster in
+  `core/.../machines/MachineMotions.kt`: `crunch_dual`, `leg_curl_kneeling`, `tbar_unsupported` (auch Gym80 4318), `machine_bench_lying`,
+  `fly_lying` (Vorderansicht liegend), `ghr`, `hip_thrust_machine`, `pendulum_squat`, `squat_press_lever`, `reverse_v_squat`, `belt_squat`,
+  `glute_standing_radial`, `multi_hip_standing`, `crunch_lying`, `ab_swing`, `leg_press_lever`, `leg_press_seated_lever`, `assist_standing`,
+  `rotary_kneeling`, `hoist_triceps_press`, `hoist_biceps_curl`, `hoist_mid_row`, `hoist_prone_leg_curl`, `hoist_rotary_calf`,
+  `hoist_abdominals`; in `MotionLibrary`: `dy_row`, `incline_press_steep`. Korrigiert: `high_row` (Oberschenkelpolster statt Brustpolster),
+  `incline_press` (Hebel von oben), `pullover` (30° Lehne, Ellbogenpolster, Ellbogen ~90°), `hack` (45°-Schlitten), `squat_machine`
+  (Hebel statt Schiene), `tbar` (Brustpolster ~40°, schräge Fußplattform), `chest_lever_seated` (hoch-außen nach tief-mittig).
+  `machines.json`: Muster neu zugeordnet, Produktcodes für alle 47 Hammer-Geräte ergänzt (IDs unverändert, Seed 8 benennt bestehende
+  Übungen über `previous` um). Super Fly heißt jetzt "Super Fly (Flys liegend)".
+- **ROC-IT-Schaukel:** `MotionSpec.rock = Rock(pivot, startDeg, endDeg, feet, hands)` dreht Hüfte, Rumpf, Polster (`MotionShape.rocks`)
+  und je nach Gerät Füße/Hände um den Drehpunkt; Griffe/Hebel behalten ihre Bahn. Nur die 19 Hoist-ROC-IT-Muster (`hoist_*`) schaukeln
+  (Rotary Torso und Chin/Dip Assist nicht). Vorderansicht: Schaukeln nur als leichte Rumpfverkürzung sichtbar.
+- **Varianten:** `MotionSpec.limbMode` (BOTH/SINGLE/ALTERNATING) und `modeLimb` (ARM/LEG, sonst die arbeitenden Gliedmaßen).
+  Einarmig: ferne Hand ruht am Oberschenkel bzw. auf der Bank (`restHand`), nur eine Hantel; einbeinig: freies Bein je nach Übung
+  angehoben, in Rumpfverlängerung (einbeiniges Kreuzheben), nach vorn (Pistol/Brücke) oder in der Startposition (Maschinen);
+  abwechselnd: ferne Seite mit Fortschritt 1 − t, zwei Hanteln. `MotionResolver.resolve(..., limbMode)`, `limbModeOf(name)`, `limbOf(name)`,
+  `withLimbMode(spec, mode, limb)`; Schlüsselwörter deutsch und englisch. Die App liest die Variante aus deutschem und englischem Namen.
+- **Bank:** `MotionSpec.bench: BenchType` (NONE/FLAT/INCLINE/DECLINE/SEATED/PREACHER/BOX), `MotionResolver.needsBench(spec)` und
+  `benchFor(spec)`; Flachbank-Muster mit "incline"/"decline" im Namen melden die verstellte Bank. Neue freie Muster mit Bank: `skull_crusher`,
+  `bench_decline`, `incline_curl`, `curl_seated`, `preacher_curl`, `concentration_curl`, `row_bench` (einarmig, Knie und Hand auf der Bank),
+  `row_incline_bench`, `pullover_bench`, `fly_bench` (liegend, Vorderansicht), `calf_seated_free`, `step_up` (Kasten), `split_squat_bench`,
+  `box_squat`, `leg_raise_bench`, `decline_crunch`, `wrist_curl`, `lateral_raise_seated`; Schulterdrücken/Trizeps über Kopf sitzend mit Lehne,
+  neu stehend ohne Bank (`overhead_press_standing`, `triceps_overhead_standing`, Boden dafür tiefer: `MotionSpec.floorY`); ohne Bank:
+  `floor_press`, `glute_bridge`. Die App nutzt `needsBench` noch nicht als Equipment-Bedingung (offen).
+- Tests: `MotionLibraryTest` prüft Gliedlängen und Bildgrenzen für jedes Muster in allen Varianten; neu `MotionVariantsTest` (9).
+  Vorschau: `MOTION_ONLY=curl,curl@SINGLE,curl@ALTERNATING` zeigt Varianten.
+- Offen/nicht belegt: Gelenkwinkel und Drehpunktlagen nennen die Hersteller selten (gezeichnet als übliche Bauform); RS-2602 (dreht die
+  Kniebank oder der Oberkörper?), RS-1103 (Ellbogenpolster?), RS-2415 (Beine gestreckt?), Gym80 4307 (Polster an der Brust?), 4317,
+  4314/4324 (Drehpunkte), 3005 (Polster hinter dem Oberschenkel?) an Fotos prüfen. Hammer Chest/Back und Glute Ham/Reverse Hyper haben
+  je eine zweite Übung, die das Datenmodell (ein Muster je Gerät) nicht abbildet. Bei bestehenden Installationen ändern sich Muskeln
+  der neu zugeordneten Geräte nicht (Seed ergänzt nur Namen und Hinweise).
+
+## Phase 18 – Körperanalyse (2.2.1, gebaut, Tests grün, nie auf Gerät)
+- Neuer Bildschirm Körperdaten > Körperanalyse (`ui/body/BodyAnalysisScreen.kt`, `BodyAnalysisViewModel`).
+- `:core` `health/BodyAnalysis.kt`:
+  - Tagesmittel je Kalendertag (`BodyDays`), Körperfett-Ausreißer (`BodyFatOutliers`: ≥ 2 %-Punkte vom Median der ±7 Tage, mind. 3 Nachbarn) werden nicht gewertet und angezeigt.
+  - Phasenerkennung (`PhaseDetector`): 7-Tage-Schnitt, rekursives Teilen an der größten Abweichung von der Sehne (Douglas-Peucker, 1 kg, mind. 21 Tage),
+    kurze Abschnitte (< 2 kg, < 6 Wochen) dem Nachbarn zuschlagen, Einordnung über Regression (|Tempo| < 0,15 %/Woche oder < 2 kg = Halten), gleiche Nachbarn zusammenfassen.
+    An echten Waagendaten des Nutzers (14 Monate) geprüft: Halten, Diät, Aufbau, Halten, Aufbau, Halten.
+  - Gewichtsband (`WeightBand`, Standard ±0,75 kg um das aktuelle Gewicht, einstellbar): pro Phase die Tage im Band, Mittelwerte Gewicht/Körperfett, daraus Fett- und fettfreie Masse.
+  - Vergleich (`BodyComparisons`): grün/rot nur über dem Rauschen (Körperfett 1 %-Punkt, Massen gleichwertig, Kraft 2,5 %), sonst grau; ab 3 Körperfettmessungen je Seite.
+    Kraft: bester geschätzter 1RM je Übung im Zeitraum der Band-Tage, nur Übungen mit ≥ 2 Trainingstagen auf beiden Seiten, Gesamt = Median. Klartext-Fazit ohne Schönreden.
+  - Phasen von Hand bearbeiten (`PhaseEdits`): Typ ändern, Ende verschieben, teilen, zusammenführen; neue Daten verlängern die letzte Phase.
+- Speicherung in SharedPreferences `body_analysis` (Phasen als Text, Bandmitte, Bandbreite), Teil der Sicherung (`BackupManager.PREF_SCHEMA`). Keine Room-Schemaänderung.
+- Quellen in `docs/DATA_SOURCES.md` und auf der Lizenzseite.
+- Nicht auf einem Gerät geprüft: Darstellung, Bedien-Dialog der Phasen, Diagramm.
+## Levellogik realistischer (in 2.3.0 übernommen, Tests grün, nie auf Gerät)
+- `strength_standards.json` Version 2: Schwellen für Maschinen und Kabel um 15 bis 40 % angehoben (Stapel/Umlenkung lassen Gewichte leichter wirken),
+  Level 3 = solide trainierter Durchschnitt, Level 5 selten. Neues optionales Feld `secondary` (Nebenmuskeln).
+- `:core` `StrengthLevels`: Nebenmuskeln zählen mit 70 % (`SECONDARY_FACTOR`), nur Sätze bis 10 Wdh. (`LEVEL_MAX_REPS`),
+  ab Level 4 muss die Schwelle in zwei Trainings erreicht sein (`confirmedE1rm`, `confirmedLevel`, `LevelResult.unconfirmed`).
+- UI: Hinweis "noch unbestätigt" in der Levels-Liste, Erklärtext angepasst. Tests in `StatsTest` ergänzt.
+- In 2.3.0 gebaut und getestet; `StatsRepositoryTest` an die Bestätigungsregel angepasst (zweites Training für Level 4). Körpergewicht aus Health Connect wird nur beim Sync übernommen.
+
+## Phase 19 – Release 2.3.0 (gebaut, Tests grün, nie auf Gerät)
+- Training nach Wochentag: `:core` `program/WeekdaySchedule` (Standardverteilung 2–6 Tage, eigene Zuordnung, Auswahl heute/nächster Tag),
+  `WeekdayStore` (Prefs `schedule`), `ProgramRepository.nextDay(today, overrides)` mit `weekdays`/`scheduledToday`. Startseite zeigt
+  "Heute · Montag" bzw. "Heute Ruhetag · nächstes am …", "Anderes Training wählen" listet alle Tage der Woche mit Wochentag.
+  Plan-Editor: Tagesmenü "Wochentag festlegen". Tests: `WeekdayScheduleTest`, `ProgramRepositoryTest.nextDayFollowsWeekday`.
+- Dashboard: Trainingskacheln als Wochenraster Mo–So über 5 Wochen (`DashboardStats.weekGrid`, `WeekTiles`).
+- Körperkarte: Kieferteil der Rückansicht entfernt; Frauenfigur (`bodymap_female.json`, gleiche Quelle/Lizenz) bei Referenz "Frauen".
+- Maschinen: gleiche Bewegung = eine Ausführung (`ExerciseGrouping.motionOf/motionLabel`, `ExerciseVariant.brand/motion`).
+  Auswahlblatt zeigt Ausführungen ("Beliebige Maschine") und darunter optional das Herstellergerät. Fehlt eine neutrale Übung,
+  wird sie bei Auswahl angelegt (`externalId = "pattern:<Muster>"`, Animation über das Muster). Test `ExerciseSeederTest.machineGroups…`.
+- Variantenauswahl: einarmig/beidarmig/abwechselnd/einbeinig als anlegbare Varianten (Animation über den Namen).
+- Hantelbank als Gym-Equipment (`Equipment.BENCH`, Migration 3→4 ergänzt bestehende Gyms). Freie Übungen, deren Animation eine Bank
+  zeigt, brauchen sie im Generator, beim Tausch und im Filter "Mein Gym" (`MotionResolver.fitsGym`).
+- Fortschritt: Tabs "Übungen" (Auswahl-Chips, Übungsblatt mit Suche, Kennzahlen-Karten) und "Rekorde" (Filter-Chip, nach Tag und Übung gruppiert) im Layout der übrigen Seiten.
+- Onboarding: Schritt "Über dich" (Mann/Frau → Levels-Referenz und Körperkarte), Plan per Vorlage, selbst bauen (leerer Plan, Editor öffnet
+  nach dem Onboarding) oder generieren mit optionalem Muskelfokus (bis 3). Tests `OnboardingViewModelTest`.
+- Google-Konto: Android-Sicherung bleibt der Weg (kein Login). Neuer Merker `install` (von der Sicherung ausgeschlossen). Frische Installation
+  mit wiederhergestellten Trainings/Plänen → Dialog "Daten aus deinem Google-Konto gefunden": übernehmen oder (nach Rückfrage) löschen und
+  neu starten. Updates älterer Versionen sehen den Dialog nicht (firstInstallTime ≠ lastUpdateTime). Tests `OnboardingGateTest`.
+- Nie auf einem Gerät geprüft: alles oben, insbesondere die echte Wiederherstellung über Google (nur mit `adb shell bmgr` oder Neuinstallation testbar).
+
+## 2.3.1 – Absturzfix Übungsliste (Tests grün, Fix nicht auf Gerät geprüft)
+- Absturz beim Antippen einer Maschinen-Grundübung mit mehreren Ausführungen (`single()` in `ExercisesScreen.choose`, gemeldet auf Xiaomi).
+  Entscheidung jetzt in `ExercisesViewModel.directPick`; `ExerciseSeederTest` tippt alle Gruppen des echten Katalogs an.
+- Dashboard: Wochenraster der Trainings-Kachel ragte über die Zeile "3 diese Woche" (Diagrammfläche 64 dp zu klein für Kopfzeile + 5 Wochen).
+  Diagrammfläche beider Überblick-Karten jetzt 108 dp, Wochentagskürzel in denselben Spalten wie die Kacheln.
+- Verlauf: auf dem Dashboard nur noch eine Kachel (Anzahl, letztes Training); Tippen öffnet die neue Seite `today/history` (`HistoryScreen`)
+  mit allen Trainings, gegliedert nach ISO-Kalenderwoche und Jahr (`DashboardStats.byCalendarWeek`, Test in `DashboardStatsTest`).
+- `WorkoutViewModelTest.heavierCompletedSetIsMarkedAsRecord` bleibt gelegentlich wackelig (Zeitverhalten im Test, nicht in der App); NPE-Ursache entschärft.
+
+## 2.3.2 – Supersatz wechselt automatisch (Tests grün, nie auf Gerät)
+- Nach einem abgehakten Satz in einem Supersatz springt die Ansicht zur nächsten Übung der Runde (`WorkoutViewModel.restAfterRound`,
+  Ziel aus `Superset.afterSet`). Test `completingSetInSupersetSwitchesToPartnerExercise`.
+- `heavierCompletedSetIsMarkedAsRecord` stabilisiert: beobachtet die Session erst nach dem Abschluss des alten Trainings (3 von 3 Läufen grün).
+
+## 2.3.3 – Geräte beim Tausch als Zusatz (Tests grün, nie auf Gerät)
+- Tausch im Training: oben "Gerät (optional)" mit "Beliebige Maschine" und allen Herstellergeräten derselben Bewegung (aktuelles markiert);
+  darunter Ersatzübungen je Bewegung zusammengefasst, Geräte als Chips. Gemeinsame Logik `data/machines/MachineVariants`
+  (auch für die Bibliothek, inkl. Anlegen der neutralen Übung). Test `SwapOptionsTest` (Gym80-Beinstrecker 3001).
+- App-Start: Planung der Ordner-Sicherung in `runCatching` (WorkManager-Fehler störten unter Robolectric andere Tests, auf Geräten wäre es ein stiller Absturz im Hintergrund gewesen).
+
+## 2.3.4 – Wochentag im Tagesnamen, "heute erledigt" (Tests grün, nie auf Gerät)
+- Fehler vom Gerät: Pläne mit Namen wie "Di · Brust Workout" zeigten doppelte Wochentage ("Mo · Di · Brust Workout"), weil die App den
+  zugewiesenen Wochentag davorsetzte. Jetzt gilt ein Kürzel im Namen als Wochentag des Tages (`WeekdaySchedule.assignNamed`, eigene Zuordnung
+  hat Vorrang) und wird in Anzeigen und Trainingsnamen ausgeblendet (`cleanName`). Die gespeicherten Namen bleiben unverändert.
+- Dashboard-Karte: oben steht das Training des heutigen Wochentags; ist es heute schon beendet, steht dort "Heute erledigt" mit Dauer,
+  Übungen, Arbeitssätzen und Volumen, darunter "Als Nächstes · <Wochentag>". An Ruhetagen "Heute Ruhetag · nächstes am …".
+
+## 2.4.0 – Phasenvergleich Gewichte, Spindnummer, Floribär
+
+- Körperanalyse: Karte "Bewegtes Gewicht je Phase" (`core/health/PhaseLoad.kt`, Test `PhaseLoadTest`). Tonnage der Arbeitssätze je Phase, auf die Woche normiert, dazu Trainings/Woche, Ø je Training und Änderung zur Vorphase (erst ab 1 Woche). Kein Gut/Schlecht-Urteil.
+- Spindnummer: neue Spalte `workout_session.lockerNumber` (Room 4 -> 5, `MIGRATION_4_5`, Schema 5.json). Abfrage einmal beim frischen Start, später über das Menü im Training änderbar.
+- Abschluss: `WorkoutSummaryDialog` mit Überblick (Dauer, Übungen, Arbeitssätze, Tonnage) und Floribär (`ui/common/Floribaer.kt`, Canvas, Stickman mit Bärenohren); danach, falls eingetragen, die Spindnummer groß. Test `lockerNumberIsStoredAndReturnedInFinishSummary`.
+- Nie auf einem Gerät gelaufen: Optik und Animation von Floribär, Dialogfolge.
+
+## 2.4.0-beta – Versionsübersicht (eigener Abschnitt "Version" oben in den Einstellungen), Alpha/Beta
+- Einstellungen > Über: "Version x (Beta)" öffnet "Version und Patchnotes" (`VersionScreen`, Daten in `core/release/Changelog.kt`, Test `ChangelogTest`). Alpha: alles vor 2.3.0, Beta: ab 2.3.0 (Signierung), kein volles Release.
+- `versionName` ist jetzt "2.4.0-beta"; die Anzeige schneidet den Zusatz ab und zeigt den Stand separat.
+- Nicht auf einem Gerät geprüft.

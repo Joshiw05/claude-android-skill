@@ -1,0 +1,227 @@
+package de.gymtracker.data.seed
+
+import android.content.Context
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
+import de.gymtracker.core.model.Equipment
+import de.gymtracker.core.model.ExerciseCategory
+import de.gymtracker.core.model.Muscle
+import de.gymtracker.data.db.GymDatabase
+import de.gymtracker.data.db.entity.ExerciseEntity
+import de.gymtracker.data.repo.ExerciseRepository
+import de.gymtracker.ui.exercises.ExercisesViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
+import org.junit.After
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
+
+@OptIn(ExperimentalCoroutinesApi::class)
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class ExerciseSeederTest {
+
+    private lateinit var context: Context
+    private lateinit var db: GymDatabase
+    private lateinit var seeder: ExerciseSeeder
+
+    @Before
+    fun setUp() {
+        Dispatchers.setMain(UnconfinedTestDispatcher())
+        context = ApplicationProvider.getApplicationContext()
+        db = Room.inMemoryDatabaseBuilder(context, GymDatabase::class.java).allowMainThreadQueries().build()
+        seeder = ExerciseSeeder(context, db, de.gymtracker.data.machines.MachineCatalog(context))
+    }
+
+    @After
+    fun tearDown() {
+        db.close()
+        Dispatchers.resetMain()
+    }
+
+    @Test
+    fun parsesAllSeedExercises() {
+        val seeds = ExerciseSeeder.parse(context.assets.open("exercises.json").bufferedReader().readText())
+        assertEquals(887, seeds.size)
+        assertEquals(seeds.size, seeds.map { it.id }.toSet().size)
+    }
+
+    @Test
+    fun seedImportsEverythingAndIsIdempotent() = runTest {
+        assertEquals(TOTAL, seeder.seed())
+        assertEquals(TOTAL, db.exerciseDao().count())
+        assertEquals(0, seeder.seed())
+        assertEquals(TOTAL, db.exerciseDao().count())
+    }
+
+    @Test
+    fun everyImportedExerciseHasPrimaryMuscleAndAStickFigureAnimation() = runTest {
+        seeder.seed()
+        val all = db.exerciseDao().search("", emptyList()).first()
+        assertEquals(TOTAL, all.size)
+        assertTrue(all.all { it.primary.isNotEmpty() }, "Übung ohne primären Muskel")
+        assertTrue(all.none { e -> e.primary.any { it in e.secondary } })
+        // Fotos gibt es nicht mehr: jede Übung nutzt die eigene 2D-Animation.
+        assertTrue(all.all { it.exercise.imagePaths.isEmpty() }, "Seed-Übung verweist noch auf Bilder")
+        val catalog = de.gymtracker.data.machines.MachineCatalog(context)
+        val known = de.gymtracker.core.machines.MotionLibrary.all.keys
+        assertTrue(all.all { catalog.motionFor(it.exercise, it.primary).id in known })
+    }
+
+    @Test
+    fun knownExercisesAreMappedSensibly() = runTest {
+        seeder.seed()
+        val dao = db.exerciseDao()
+        val bench = dao.getByExternalId("Barbell_Bench_Press_-_Medium_Grip")
+        assertNotNull(bench)
+        assertEquals(Equipment.BARBELL, bench.equipment)
+        val benchFull = assertNotNull(dao.getWithMuscles(bench.id))
+        assertEquals(listOf(Muscle.CHEST), benchFull.primary)
+        assertTrue(Muscle.TRICEPS in benchFull.secondary)
+
+        val facePull = assertNotNull(dao.search("face pull", emptyList()).first().firstOrNull())
+        assertTrue(Muscle.REAR_DELTS in facePull.primary)
+    }
+
+    @Test
+    fun everySeedExerciseHasGermanNameAndIsFoundInBothLanguages() = runTest {
+        seeder.seed()
+        val dao = db.exerciseDao()
+        val all = dao.search("", emptyList()).first()
+        assertTrue(all.all { it.exercise.nameEn.isNotBlank() && it.exercise.name.isNotBlank() })
+        val bench = assertNotNull(dao.getByExternalId("Barbell_Bench_Press_-_Medium_Grip"))
+        assertEquals("Barbell Bench Press - Medium Grip", bench.nameEn)
+        assertTrue("Bankdrücken" in bench.name, bench.name)
+        assertTrue(dao.search("bankdrücken", emptyList()).first().any { it.exercise.id == bench.id })
+        assertTrue(dao.search("bench press", emptyList()).first().any { it.exercise.id == bench.id })
+        // Mindestens 90 % der Übungen sind tatsächlich übersetzt (Eigennamen wie "Burpees" dürfen gleich bleiben).
+        val translated = all.count { it.exercise.name != it.exercise.nameEn }
+        assertTrue(translated >= all.size * 0.9, "nur $translated von ${all.size} übersetzt")
+        // Leerzeichen und Bindestriche sind egal: "skull crusher" findet "EZ-Bar Skullcrusher".
+        val skull = dao.search("skull crushers liegend", emptyList()).first()
+        assertTrue(skull.any { it.exercise.externalId == "EZ-Bar_Skullcrusher" && it.exercise.name.startsWith("Skull Crushers liegend") })
+        assertTrue(dao.search("skull crusher", emptyList()).first().any { it.exercise.externalId == "EZ-Bar_Skullcrusher" })
+        // Geräte bleiben über Marke und Modell auffindbar.
+        assertTrue(dao.search("RS-1103", emptyList()).first().isNotEmpty())
+        assertTrue(dao.search("Triceps Extension", emptyList()).first().any { it.exercise.nameEn.startsWith("Hoist") && it.exercise.name.startsWith("Hoist") })
+    }
+
+    @Test
+    fun upgradeTranslatesOriginalNamesButKeepsUserRenames() = runTest {
+        val dao = db.exerciseDao()
+        // Stand vor dem Update: englische Namen, kein nameEn.
+        dao.insert(ExerciseEntity(externalId = "Barbell_Bench_Press_-_Medium_Grip", name = "Barbell Bench Press - Medium Grip", equipment = Equipment.BARBELL))
+        dao.insert(ExerciseEntity(externalId = "Barbell_Squat", name = "Meine Kniebeuge", equipment = Equipment.BARBELL))
+        seeder.seed()
+        val bench = assertNotNull(dao.getByExternalId("Barbell_Bench_Press_-_Medium_Grip"))
+        assertTrue("Bankdrücken" in bench.name, bench.name)
+        assertEquals("Barbell Bench Press - Medium Grip", bench.nameEn)
+        val squat = assertNotNull(dao.getByExternalId("Barbell_Squat"))
+        assertEquals("Meine Kniebeuge", squat.name)
+        assertEquals("Barbell Squat", squat.nameEn)
+    }
+
+    @Test
+    fun seedKeepsUserChanges() = runTest {
+        seeder.seed()
+        val dao = db.exerciseDao()
+        val e = assertNotNull(dao.getByExternalId("Barbell_Bench_Press_-_Medium_Grip"))
+        dao.update(e.copy(notes = "mein Hinweis"))
+        // Erneuter Import (z. B. nach Seed-Update) darf Notizen nicht überschreiben.
+        seeder.seed()
+        assertEquals("mein Hinweis", dao.getByExternalId(e.externalId!!)?.notes)
+    }
+
+    @Test
+    fun repositorySavesCustomExerciseAndUpdates() = runTest {
+        val repo = ExerciseRepository(db.exerciseDao())
+        val id = repo.save(
+            ExerciseEntity(name = "Meine Maschine", equipment = Equipment.MACHINE, videoUri = "https://example.com/v"),
+            primary = setOf(Muscle.LATS),
+            secondary = setOf(Muscle.LATS, Muscle.BICEPS),
+        )
+        val saved = assertNotNull(repo.get(id))
+        assertTrue(saved.exercise.isCustom)
+        assertEquals(listOf(Muscle.LATS), saved.primary)
+        assertEquals(listOf(Muscle.BICEPS), saved.secondary)
+
+        repo.save(saved.exercise.copy(name = "Meine Maschine 2"), setOf(Muscle.CHEST), emptySet())
+        val updated = assertNotNull(repo.get(id))
+        assertEquals("Meine Maschine 2", updated.exercise.name)
+        assertEquals(listOf(Muscle.CHEST), updated.primary)
+        assertTrue(updated.secondary.isEmpty())
+    }
+
+    @Test
+    fun viewModelFiltersByEquipmentMuscleAndCategory() = runTest {
+        seeder.seed()
+        val vm = ExercisesViewModel(ExerciseRepository(db.exerciseDao()), de.gymtracker.data.repo.GymRepository(db), de.gymtracker.data.machines.MachineCatalog(context))
+        val job = kotlinx.coroutines.CoroutineScope(UnconfinedTestDispatcher(testScheduler)).also {
+            it.launch { vm.exercises.collect {} }
+        }
+
+        vm.selectMuscle(Muscle.CHEST)
+        vm.toggleEquipment(Equipment.BARBELL)
+        // Room-Flows laufen asynchron, daher auf das gefilterte Ergebnis warten.
+        val chestBarbell = vm.exercises.first { l -> l.isNotEmpty() && l.all { it.exercise.equipment == Equipment.BARBELL && Muscle.CHEST in it.primary } }
+        assertTrue(chestBarbell.isNotEmpty())
+        assertTrue(chestBarbell.all { Muscle.CHEST in it.primary && it.exercise.equipment == Equipment.BARBELL })
+        assertTrue(chestBarbell.all { it.exercise.category == ExerciseCategory.STRENGTH })
+
+        vm.query.value = "zzzzqqq"
+        vm.exercises.first { it.isEmpty() }
+        job.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+    }
+
+    @Test
+    fun machineGroupsMergeSameMotionAndOfferBrandsOptionally() = runTest {
+        seeder.seed()
+        val vm = ExercisesViewModel(ExerciseRepository(db.exerciseDao()), de.gymtracker.data.repo.GymRepository(db), de.gymtracker.data.machines.MachineCatalog(context))
+        val job = kotlinx.coroutines.CoroutineScope(UnconfinedTestDispatcher(testScheduler)).also {
+            it.launch { vm.groups.collect {} }
+        }
+        val groups = vm.groups.first { it.isNotEmpty() }
+        val dump = groups.filter { it.machineChoices.isNotEmpty() }.joinToString("\n") { g ->
+            "## ${g.name}\n" + g.machineChoices.joinToString("\n") { c -> "  ${c.title} [${c.generic?.item?.exercise?.name ?: "neu"}] <- " + c.brands.joinToString(" | ") { it.label } }
+        }
+        System.getenv("DUMP_DIR")?.let { java.io.File(it, "machine_choices.txt").writeText(dump) }
+        // Antippen darf bei keiner Gruppe abstürzen (2.3.0: single() bei mehreren Ausführungen).
+        groups.forEach { vm.directPick(it) }
+        assertEquals(null, vm.directPick(groups.single { it.key == "machine:fly" }), "mehrere Ausführungen: Auswahlblatt")
+        assertEquals(null, vm.directPick(groups.single { it.key == "machine:ab_swing" }), "nur Herstellergerät: Auswahlblatt mit neutraler Ausführung")
+        val fly = groups.single { it.key == "machine:fly" }
+        assertEquals(2, fly.machineChoices.size, dump)
+        val straight = fly.machineChoices.single { it.generic != null }
+        assertEquals(2, straight.brands.size)
+        val bent = fly.machineChoices.single { it.generic == null }
+        assertEquals("Butterfly (Arme angewinkelt, mit Polstern)", bent.title)
+        assertEquals(1, bent.brands.size)
+        // Neutrale Ausführung wird einmal angelegt und danach wiederverwendet.
+        val createdD = kotlinx.coroutines.CompletableDeferred<Long>()
+        vm.pickNeutral(bent) { createdD.complete(it) }
+        val created = createdD.await()
+        val again = vm.groups.first { l -> l.single { it.key == "machine:fly" }.machineChoices.all { it.generic != null } }
+        val merged = again.single { it.key == "machine:fly" }
+        assertEquals(2, merged.machineChoices.size)
+        assertEquals(created, merged.machineChoices.single { it.motion == "fly_bent" }.generic!!.item.exercise.id)
+        assertEquals("fly", de.gymtracker.data.machines.MachineCatalog(context).motionFor(merged.machineChoices.single { it.motion == "fly_bent" }.generic!!.item.exercise).id)
+        val second = kotlinx.coroutines.CompletableDeferred<Long>()
+        vm.pickNeutral(bent) { second.complete(it) }
+        assertEquals(created, second.await())
+        job.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+    }
+
+    private val TOTAL get() = 887 + de.gymtracker.data.machines.MachineCatalog(context).seeds.size
+}
