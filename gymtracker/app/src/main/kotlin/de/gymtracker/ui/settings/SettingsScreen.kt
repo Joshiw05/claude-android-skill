@@ -71,6 +71,16 @@ fun SettingsScreen(
     var showCsvInfo by remember { mutableStateOf(false) }
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+        SectionTitle("Version")
+        val current = androidx.compose.ui.platform.LocalContext.current.let { c ->
+            runCatching { c.packageManager.getPackageInfo(c.packageName, 0).versionName }.getOrNull().orEmpty().substringBefore('-')
+        }
+        ListItem(
+            headlineContent = { Text("Stickpump $current (${de.gymtracker.core.release.Changelog.channelOf(current).label})") },
+            supportingContent = { Text("Versionsübersicht und Patchnotes") },
+            modifier = Modifier.clickable(onClick = onOpenVersion),
+        )
+        HorizontalDivider()
         SectionTitle("Training")
         ListItem(
             headlineContent = { Text("Gym-Profile") },
@@ -200,15 +210,6 @@ fun SettingsScreen(
         HealthConnectSection()
 
         SectionTitle("Über")
-        val current = androidx.compose.ui.platform.LocalContext.current.let { c ->
-            runCatching { c.packageManager.getPackageInfo(c.packageName, 0).versionName }.getOrNull().orEmpty().substringBefore('-')
-        }
-        ListItem(
-            headlineContent = { Text("Version $current (${de.gymtracker.core.release.Changelog.channelOf(current).label})") },
-            supportingContent = { Text("Versionsübersicht und Patchnotes") },
-            modifier = Modifier.clickable(onClick = onOpenVersion),
-        )
-        HorizontalDivider()
         ListItem(
             headlineContent = { Text("Lizenzen und Quellen") },
             supportingContent = { Text("Übungsdaten, Körperkarte und verwendete Bibliotheken") },

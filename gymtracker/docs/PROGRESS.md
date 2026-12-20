@@ -563,7 +563,7 @@ Projektplan (Phasen 0–10) ist damit abgeschlossen.
 - Abschluss: `WorkoutSummaryDialog` mit Überblick (Dauer, Übungen, Arbeitssätze, Tonnage) und Floribär (`ui/common/Floribaer.kt`, Canvas, Stickman mit Bärenohren); danach, falls eingetragen, die Spindnummer groß. Test `lockerNumberIsStoredAndReturnedInFinishSummary`.
 - Nie auf einem Gerät gelaufen: Optik und Animation von Floribär, Dialogfolge.
 
-## 2.4.0-beta – Versionsübersicht, Alpha/Beta
+## 2.4.0-beta – Versionsübersicht (eigener Abschnitt "Version" oben in den Einstellungen), Alpha/Beta
 - Einstellungen > Über: "Version x (Beta)" öffnet "Version und Patchnotes" (`VersionScreen`, Daten in `core/release/Changelog.kt`, Test `ChangelogTest`). Alpha: alles vor 2.3.0, Beta: ab 2.3.0 (Signierung), kein volles Release.
 - `versionName` ist jetzt "2.4.0-beta"; die Anzeige schneidet den Zusatz ab und zeigt den Stand separat.
 - Nicht auf einem Gerät geprüft.
