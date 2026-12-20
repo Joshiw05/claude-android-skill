@@ -451,3 +451,18 @@ Projektplan (Phasen 0–10) ist damit abgeschlossen.
   Phase wird erst beim Zeichnen gelesen (keine Recomposition pro Bild). Korrigiert: Curl und Trizepsdrücken (Ellbogen fix),
   Frontheben (Arm gestreckt), Kickback (Oberarm am Rumpf), Bankdrücken (Startposition).
 - Referenz-Repos (nur Konzepte): hammaadworks/stickfit, android/compose-samples, android/snippets.
+
+## Phase 18 – Körperanalyse (2.2.1, gebaut, Tests grün, nie auf Gerät)
+- Neuer Bildschirm Körperdaten > Körperanalyse (`ui/body/BodyAnalysisScreen.kt`, `BodyAnalysisViewModel`).
+- `:core` `health/BodyAnalysis.kt`:
+  - Tagesmittel je Kalendertag (`BodyDays`), Körperfett-Ausreißer (`BodyFatOutliers`: ≥ 2 %-Punkte vom Median der ±7 Tage, mind. 3 Nachbarn) werden nicht gewertet und angezeigt.
+  - Phasenerkennung (`PhaseDetector`): 7-Tage-Schnitt, rekursives Teilen an der größten Abweichung von der Sehne (Douglas-Peucker, 1 kg, mind. 21 Tage),
+    kurze Abschnitte (< 2 kg, < 6 Wochen) dem Nachbarn zuschlagen, Einordnung über Regression (|Tempo| < 0,15 %/Woche oder < 2 kg = Halten), gleiche Nachbarn zusammenfassen.
+    An echten Waagendaten des Nutzers (14 Monate) geprüft: Halten, Diät, Aufbau, Halten, Aufbau, Halten.
+  - Gewichtsband (`WeightBand`, Standard ±0,75 kg um das aktuelle Gewicht, einstellbar): pro Phase die Tage im Band, Mittelwerte Gewicht/Körperfett, daraus Fett- und fettfreie Masse.
+  - Vergleich (`BodyComparisons`): grün/rot nur über dem Rauschen (Körperfett 1 %-Punkt, Massen gleichwertig, Kraft 2,5 %), sonst grau; ab 3 Körperfettmessungen je Seite.
+    Kraft: bester geschätzter 1RM je Übung im Zeitraum der Band-Tage, nur Übungen mit ≥ 2 Trainingstagen auf beiden Seiten, Gesamt = Median. Klartext-Fazit ohne Schönreden.
+  - Phasen von Hand bearbeiten (`PhaseEdits`): Typ ändern, Ende verschieben, teilen, zusammenführen; neue Daten verlängern die letzte Phase.
+- Speicherung in SharedPreferences `body_analysis` (Phasen als Text, Bandmitte, Bandbreite), Teil der Sicherung (`BackupManager.PREF_SCHEMA`). Keine Room-Schemaänderung.
+- Quellen in `docs/DATA_SOURCES.md` und auf der Lizenzseite.
+- Nicht auf einem Gerät geprüft: Darstellung, Bedien-Dialog der Phasen, Diagramm.

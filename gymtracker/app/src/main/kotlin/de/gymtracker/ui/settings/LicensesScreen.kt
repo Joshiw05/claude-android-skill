@@ -70,6 +70,14 @@ val LICENSE_ENTRIES = listOf(
         "Die Schwellen für die Levels sind eigene, grobe Schätzungen in Anlehnung an gängige Kraftstandards und keine übernommene Tabelle.",
     ),
     LicenseEntry(
+        "Körperanalyse: Studien und Schwellen",
+        "Wissenschaftliche Veröffentlichungen, nur Zahlen als Fakten zitiert",
+        "Messrauschen Körperfett und Gewicht: Kutáč et al. 2015 (Inter-daily variability in body composition among young men, " +
+            "J Physiol Anthropol, Tanita BC-418): Tag-zu-Tag ca. 1 %-Punkt, Woche ca. 1,2 %-Punkte. Abnahmetempo 0,5–1 % pro Woche: " +
+            "Helms et al. 2014 (JISSN). Zunahmetempo 0,25–0,5 % pro Woche: Iraki et al. 2019 (Sports). Schwelle 1 %-Punkt, " +
+            "Ausreißer-Grenze 2 %-Punkte, Kraft-Schwelle 2,5 % und die Phasenerkennung sind eigene Festlegungen.",
+    ),
+    LicenseEntry(
         "Referenzprojekte",
         "wger (AGPL), Liftosaur (AGPL), simonalveteg/workout-tracker (ohne Lizenz)",
         "Nur als Anregung für Konzepte gelesen. Es wurde kein Code, keine Daten und keine Grafik daraus übernommen.",
